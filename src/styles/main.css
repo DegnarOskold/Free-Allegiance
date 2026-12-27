@@ -1115,4 +1115,20 @@ body,
   box-shadow: 0 3px 14px rgba(239, 83, 80, 0.35);
 }
 
+.stepper-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 3px;
+}
+
+.stepper-btn {
+  min-width: 30px;
+  padding: 4px 6px;
+  font-weight: 700;
+}
+
+
 

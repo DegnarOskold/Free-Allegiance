@@ -1,6 +1,6 @@
-import { BUILDINGS, ORES, ROCK_TYPES } from '../data/catalog';
+import { BUILDINGS, ORES, ROCK_TYPES, WARHEADS } from '../data/catalog';
 import { canPlaceBuilding } from '../engine/commands';
-import type { Asteroid, BuildingInstance, BuildingType, GameState } from '../types/game';
+import type { Asteroid, BuildingInstance, BuildingType, GameState, ShipClass } from '../types/game';
 
 export interface ColonyCamera {
   offsetX: number;
@@ -438,12 +438,14 @@ function drawBattleShipSprite(
   sx: number,
   sy: number,
   screenAngle: number,
-  shipClass: 'scout' | 'colony_ship' | 'interceptor' | 'frigate',
+  shipClass: ShipClass,
   color: string,
   accent: string,
   hpRatio: number,
   zoom: number,
-  nowSec: number
+  nowSec: number,
+  showHpBar = true,
+  thrusterBoost = false
 ): void {
   const scale = zoom * (shipClass === 'frigate' ? 1.35 : shipClass === 'colony_ship' ? 1.15 : shipClass === 'interceptor' ? 0.98 : 0.78);
 
@@ -451,14 +453,31 @@ function drawBattleShipSprite(
   ctx.translate(sx, sy);
   ctx.rotate(screenAngle);
 
-  // Engine thruster glow
+  // Engine thruster glow (idle dim when stationed, bright plume when flying/departing)
   const flicker = 0.75 + 0.25 * Math.sin(nowSec * 36 + sx);
-  ctx.fillStyle = accent || '#38d6d6';
-  ctx.globalAlpha = 0.85;
-  ctx.beginPath();
-  ctx.arc(-10 * scale, 0, 3.6 * scale * flicker, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.globalAlpha = 1;
+  if (thrusterBoost) {
+    ctx.strokeStyle = accent || '#38d6d6';
+    ctx.globalAlpha = 0.85;
+    ctx.lineWidth = 4 * scale;
+    ctx.beginPath();
+    ctx.moveTo(-9 * scale, 0);
+    ctx.lineTo(-26 * scale * flicker, 0);
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.6 * scale;
+    ctx.beginPath();
+    ctx.moveTo(-9 * scale, 0);
+    ctx.lineTo(-19 * scale * flicker, 0);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  } else {
+    ctx.fillStyle = accent || '#38d6d6';
+    ctx.globalAlpha = showHpBar ? 0.85 : 0.45;
+    ctx.beginPath();
+    ctx.arc(-10 * scale, 0, (showHpBar ? 3.6 : 2.3) * scale * flicker, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  }
 
   // Hull silhouette by class
   ctx.fillStyle = color;
@@ -517,14 +536,16 @@ function drawBattleShipSprite(
 
   ctx.restore();
 
-  // Micro HP bar directly above ship
-  const bw = (shipClass === 'frigate' ? 28 : 20) * zoom;
-  const bh = Math.max(2.5, 3.2 * zoom);
-  const clamped = Math.max(0, Math.min(1, hpRatio));
-  ctx.fillStyle = 'rgba(7, 11, 16, 0.85)';
-  ctx.fillRect(sx - bw / 2, sy - 15 * zoom, bw, bh);
-  ctx.fillStyle = clamped > 0.55 ? '#4ce07a' : clamped > 0.25 ? '#f0a830' : '#ef4444';
-  ctx.fillRect(sx - bw / 2, sy - 15 * zoom, bw * clamped, bh);
+  if (showHpBar) {
+    // Micro HP bar directly above combat ship
+    const bw = (shipClass === 'frigate' ? 28 : 20) * zoom;
+    const bh = Math.max(2.5, 3.2 * zoom);
+    const clamped = Math.max(0, Math.min(1, hpRatio));
+    ctx.fillStyle = 'rgba(7, 11, 16, 0.85)';
+    ctx.fillRect(sx - bw / 2, sy - 15 * zoom, bw, bh);
+    ctx.fillStyle = clamped > 0.55 ? '#4ce07a' : clamped > 0.25 ? '#f0a830' : '#ef4444';
+    ctx.fillRect(sx - bw / 2, sy - 15 * zoom, bw * clamped, bh);
+  }
 }
 
 export function renderColonySurface(
@@ -749,7 +770,7 @@ export function renderColonySurface(
     }
   }
 
-  // Colony-wide Aegis shield energy dome shimmer (pulses intensely when absorbing orbital fire!)
+  // Colony-wide Aegis shield energy dome shimmer (pulses intensely when absorbing orbital fire or missile hits!)
   if (asteroid.shieldCurrent > 0 && asteroid.empStormTimer <= 0) {
     const mid = tileToIsoScreen(
       (asteroid.gridSize - 1) / 2,
@@ -761,7 +782,7 @@ export function renderColonySurface(
     );
     const rx = (asteroid.gridSize * tw) / 2.2;
     const ry = (asteroid.gridSize * th) / 1.85;
-    const hitFlash = activeBattle?.shieldHitFlash ?? 0;
+    const hitFlash = Math.max(activeBattle?.shieldHitFlash ?? 0, asteroid.shieldHitFlash ?? 0);
     ctx.save();
     ctx.beginPath();
     ctx.ellipse(mid.x, mid.y + th * 0.35, rx, ry, 0, 0, Math.PI * 2);
@@ -770,6 +791,89 @@ export function renderColonySurface(
     ctx.stroke();
     ctx.fillStyle = `rgba(56, 214, 240, ${0.045 + hitFlash * 0.16})`;
     ctx.fill();
+    ctx.restore();
+  }
+
+  // Stationed ships sitting still in high orbit over the asteroid (descend during combat or fly off on dispatch!)
+  if (asteroid.owner) {
+    const ownerFaction = state.factions[asteroid.owner];
+    const center = (asteroid.gridSize - 1) / 2;
+    const orbitR = asteroid.gridSize * 0.58;
+    const parkedShips: { cls: ShipClass; x: number; y: number; slotIdx: number }[] = [];
+    let slotIdx = 0;
+    for (const cls of ['frigate', 'interceptor', 'colony_ship', 'scout'] as ShipClass[]) {
+      const count = Math.min(10, asteroid.stationedShips[cls] ?? 0);
+      for (let k = 0; k < count; k++) {
+        const theta = ((slotIdx * 2.39996) + 0.5) % (Math.PI * 2);
+        parkedShips.push({
+          cls,
+          x: center + Math.cos(theta) * orbitR,
+          y: center + Math.sin(theta) * orbitR,
+          slotIdx,
+        });
+        slotIdx++;
+      }
+    }
+    parkedShips.sort((a, b) => a.x + a.y - (b.x + b.y));
+    for (const ps of parkedShips) {
+      const ground = tileToIsoScreen(ps.x, ps.y, asteroid.gridSize, width, height, camera);
+      const sr = (ps.cls === 'frigate' ? 9 : 5.5) * camera.zoom;
+      ctx.save();
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
+      ctx.beginPath();
+      ctx.ellipse(ground.x, ground.y + th * 0.45, sr, sr * 0.5, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Stationary in high orbit (z=92) facing tangent to the asteroid with minimal station-keeping hum
+      const bob = Math.sin(nowSec * 1.6 + ps.slotIdx * 1.9) * 1.5 * camera.zoom;
+      const sx = ground.x;
+      const sy = ground.y + th * 0.4 - 92 * camera.zoom + bob;
+      const facing = Math.atan2(center - ps.y, center - ps.x) + Math.PI / 2;
+      const isoVx = (Math.cos(facing) - Math.sin(facing)) * (tw / 2);
+      const isoVy = (Math.cos(facing) + Math.sin(facing)) * (th / 2);
+      drawBattleShipSprite(
+        ctx,
+        sx,
+        sy,
+        Math.atan2(isoVy, isoVx),
+        ps.cls,
+        ownerFaction.color,
+        ownerFaction.accent,
+        1,
+        camera.zoom,
+        nowSec,
+        false,
+        false
+      );
+    }
+  }
+
+  // Departing ships breaking orbit and accelerating off-screen when dispatched!
+  const departingHere = (state.departingShips ?? []).filter((d) => d.asteroidId === asteroid.id);
+  for (const dep of departingHere) {
+    const pos = tileToIsoScreen(dep.x, dep.y, asteroid.gridSize, width, height, camera);
+    const sx = pos.x;
+    const sy = pos.y + th * 0.4 - dep.z * camera.zoom;
+    const isoVx = (dep.vx - dep.vy) * (tw / 2);
+    const isoVy = (dep.vx + dep.vy) * (th / 2) - dep.vz * 0.25 * camera.zoom;
+    const f = state.factions[dep.owner];
+    ctx.save();
+    ctx.globalAlpha = Math.max(0.15, 1 - dep.age / Math.max(0.2, dep.duration));
+    drawBattleShipSprite(
+      ctx,
+      sx,
+      sy,
+      Math.atan2(isoVy, isoVx),
+      dep.shipClass,
+      f.color,
+      f.accent,
+      1,
+      camera.zoom,
+      nowSec,
+      false,
+      true
+    );
     ctx.restore();
   }
 
@@ -801,7 +905,6 @@ export function renderColonySurface(
 
       ctx.save();
       ctx.lineCap = 'round';
-      // Outer energy glow
       ctx.strokeStyle = beam.color;
       ctx.globalAlpha = alpha * 0.55;
       ctx.lineWidth = 5 * camera.zoom;
@@ -809,7 +912,6 @@ export function renderColonySurface(
       ctx.moveTo(fx, fy);
       ctx.lineTo(tx, ty);
       ctx.stroke();
-      // Crisp bright inner core
       ctx.strokeStyle = '#ffffff';
       ctx.globalAlpha = alpha * 0.95;
       ctx.lineWidth = 1.8 * camera.zoom;
@@ -820,7 +922,7 @@ export function renderColonySurface(
       ctx.restore();
     }
 
-    // 3. Orbiting starships sorted back-to-front by isometric depth
+    // 3. Orbiting & descending combat starships sorted back-to-front by isometric depth
     const sortedShips = activeBattle.ships
       .filter((s) => s.hp > 0)
       .sort((a, b) => a.x + a.y - (b.x + b.y));
@@ -828,9 +930,9 @@ export function renderColonySurface(
     for (const ship of sortedShips) {
       const pos = tileToIsoScreen(ship.x, ship.y, asteroid.gridSize, width, height, camera);
       const hoverBob = Math.sin(nowSec * 3.4 + ship.orbitSeed * 5) * 3.5 * camera.zoom;
+      const alt = ship.z ?? 54;
       const sx = pos.x;
-      const sy = pos.y + th * 0.4 - 54 * camera.zoom + hoverBob;
-      // Project grid velocity into isometric screen heading
+      const sy = pos.y + th * 0.4 - alt * camera.zoom + hoverBob;
       const isoVx = (ship.vx - ship.vy) * (tw / 2);
       const isoVy = (ship.vx + ship.vy) * (th / 2);
       const screenAngle = Math.atan2(isoVy, isoVx);
@@ -845,21 +947,132 @@ export function renderColonySurface(
         f.accent,
         ship.hp / Math.max(1, ship.maxHp),
         camera.zoom,
-        nowSec
+        nowSec,
+        true,
+        false
       );
     }
   }
 
-  // Colony surface combat visual effects
+  // Surface Point-Defense Laser beams firing upward at descending missiles!
+  const surfaceBeamsHere = (state.surfaceBeams ?? []).filter((b) => b.asteroidId === asteroid.id);
+  for (const beam of surfaceBeamsHere) {
+    const p = Math.min(1, beam.age / Math.max(0.05, beam.duration));
+    const alpha = 1 - p;
+    const fromPos = tileToIsoScreen(beam.fromX, beam.fromY, asteroid.gridSize, width, height, camera);
+    const toPos = tileToIsoScreen(beam.toX, beam.toY, asteroid.gridSize, width, height, camera);
+    const fx = fromPos.x;
+    const fy = fromPos.y + th * 0.4 - beam.fromZ * camera.zoom;
+    const tx = toPos.x;
+    const ty = toPos.y + th * 0.4 - beam.toZ * camera.zoom;
+
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = beam.color;
+    ctx.globalAlpha = alpha * 0.65;
+    ctx.lineWidth = 5.5 * camera.zoom;
+    ctx.beginPath();
+    ctx.moveTo(fx, fy);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.strokeStyle = '#ffffff';
+    ctx.globalAlpha = alpha;
+    ctx.lineWidth = 2 * camera.zoom;
+    ctx.beginPath();
+    ctx.moveTo(fx, fy);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Descending incoming missiles plunging toward the colony surface (original Fragile Allegiance style!)
+  const surfaceMissilesHere = (state.surfaceMissiles ?? []).filter((m) => m.asteroidId === asteroid.id);
+  for (const sm of surfaceMissilesHere) {
+    const def = WARHEADS[sm.warhead];
+    const mPos = tileToIsoScreen(sm.x, sm.y, asteroid.gridSize, width, height, camera);
+    const tPos = tileToIsoScreen(sm.targetX, sm.targetY, asteroid.gridSize, width, height, camera);
+    const mx = mPos.x;
+    const my = mPos.y + th * 0.4 - sm.z * camera.zoom;
+    const tx = tPos.x;
+    const ty = tPos.y + th * 0.45;
+
+    // 1. Pulsing ground impact target reticle
+    const pulse = 0.5 + 0.5 * Math.sin(nowSec * 14);
+    ctx.save();
+    ctx.strokeStyle = def.color;
+    ctx.globalAlpha = 0.45 + pulse * 0.45;
+    ctx.lineWidth = 1.8 * camera.zoom;
+    ctx.beginPath();
+    ctx.ellipse(tx, ty, (11 + pulse * 4) * camera.zoom, (6 + pulse * 2) * camera.zoom, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Dashed descent vector to target tile
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.lineTo(tx, ty);
+    ctx.globalAlpha = 0.35;
+    ctx.lineWidth = 1.2 * camera.zoom;
+    ctx.setLineDash([4 * camera.zoom, 4 * camera.zoom]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // 2. Plunging warhead body & bright exhaust trail
+    const fallAngle = Math.atan2(ty - my, tx - mx);
+    ctx.save();
+    // Smoke/fire exhaust trail behind the plunging missile
+    ctx.strokeStyle = def.color;
+    ctx.lineWidth = 3.2 * camera.zoom;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.lineTo(mx - Math.cos(fallAngle) * 26 * camera.zoom, my - Math.sin(fallAngle) * 26 * camera.zoom);
+    ctx.stroke();
+
+    ctx.strokeStyle = '#fff5d6';
+    ctx.lineWidth = 1.4 * camera.zoom;
+    ctx.beginPath();
+    ctx.moveTo(mx, my);
+    ctx.lineTo(mx - Math.cos(fallAngle) * 14 * camera.zoom, my - Math.sin(fallAngle) * 14 * camera.zoom);
+    ctx.stroke();
+
+    // Warhead nose cone
+    ctx.translate(mx, my);
+    ctx.rotate(fallAngle);
+    ctx.fillStyle = '#ffffff';
+    ctx.strokeStyle = def.color;
+    ctx.lineWidth = 1.2 * camera.zoom;
+    ctx.beginPath();
+    ctx.moveTo(8 * camera.zoom, 0);
+    ctx.lineTo(-5 * camera.zoom, -3.5 * camera.zoom);
+    ctx.lineTo(-3 * camera.zoom, 0);
+    ctx.lineTo(-5 * camera.zoom, 3.5 * camera.zoom);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+
+    // Warhead badge & armor pips (for multi-HP warheads like EMP/Cluster/Nuke)
+    ctx.save();
+    ctx.font = `700 ${Math.max(8, Math.round(9 * camera.zoom))}px "Share Tech Mono", monospace`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = def.color;
+    const hpTag = sm.maxHp > 1 ? `${def.short} ${sm.hp}/${sm.maxHp}` : def.short;
+    ctx.fillText(hpTag, mx, my - 10 * camera.zoom);
+    ctx.restore();
+  }
+
+  // Colony surface & mid-air combat visual effects
   for (const fx of state.effects) {
     if (fx.scope !== 'colony' || fx.asteroidId !== asteroid.id) continue;
     const pos = tileToIsoScreen(fx.x, fx.y, asteroid.gridSize, width, height, camera);
     const p = Math.min(1, fx.age / fx.duration);
     const alpha = 1 - p;
+    const zLift = (fx.z ?? 0) * camera.zoom;
     ctx.save();
     ctx.globalAlpha = alpha;
     ctx.beginPath();
-    ctx.arc(pos.x, pos.y + th * 0.3, (14 + p * 28) * camera.zoom, 0, Math.PI * 2);
+    ctx.arc(pos.x, pos.y + th * 0.3 - zLift, (14 + p * 28) * camera.zoom, 0, Math.PI * 2);
     ctx.fillStyle = fx.color;
     ctx.fill();
     ctx.restore();

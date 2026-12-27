@@ -116,9 +116,9 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Use the FLEET Command hub to build a warship in your Orbital Shipyard (watching its live progress bar) and transfer reinforcements to a frontier colony.',
     howItWorks: [
-      'Open the FLEET tab to inspect stationed ships, live Shipyard/Silo progress bars, and Active Sector Contacts across all your colonies.',
+      'Open the FLEET tab to inspect stationed ships, live Shipyard/Silo progress bars, and Active Sector Contacts across all your colonies. Stationed ships visibly hold high orbit above your Colony Surface.',
       'Queue Viper Interceptors (+INT) or heavy Aegis Frigates (+FRG) from any colony with an Orbital Shipyard — warships take real time to construct (use 4× or 8× to speed up!).',
-      'Use REINFORCE on a colony card (then tap a friendly destination asteroid on the Sector Map) to shuttle warships to fortify frontline bases.',
+      'Use REINFORCE to open the Fleet Composer, choose exact ship counts, and dispatch them. You can even tap any friendly fleet in transit on the Sector Map (or click REDIRECT in FLEET) to reroute it mid-flight!',
     ],
     failTip: 'Open FLEET, queue an Interceptor or Frigate at Alpha-Shipyard and let it finish construction, and dispatch REINFORCE to Beta-Frontier.',
     defaultTab: 'sector',
@@ -131,7 +131,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Launch a strike wing of Interceptors and Frigates, watch the live orbital battle unfold over the enemy Colony Surface, and capture their asteroid intact.',
     howItWorks: [
-      'When your strike wing reaches an enemy colony, a real-time Orbital Battle erupts directly above its Colony Surface! Tap ⚔ WATCH BATTLE to view ships dogfighting and Point-Defense Lasers firing live.',
+      'When your strike wing reaches an enemy colony, a real-time Orbital Battle erupts directly above its Colony Surface! Defending orbital garrisons descend into combat while Point-Defense Lasers fire upward live.',
       'Once your ships clear defending fighters, lasers, and shields and break the Command Hub defenses, you capture the asteroid intact with its remaining buildings!',
       'If a battle ever turns against you in a campaign, tap RETREAT to withdraw your surviving attackers back home.',
     ],
@@ -144,11 +144,11 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     group: 'Fleets & Offense',
     title: 'Missile Warfare & EMP Tactics',
     durationLabel: '~2 min',
-    shortDesc: 'Strip a shielded enemy colony with an Arc-Pulse EMP warhead, then land a heavy Cluster or Nuclear follow-up strike.',
+    shortDesc: 'Strip a shielded enemy colony with an Arc-Pulse EMP warhead, then land a heavy Cluster or Nuclear follow-up strike (or coordinated saturation wave).',
     howItWorks: [
-      'Heavily shielded colonies with Point-Defense Lasers shred lone HE rockets. Strike smart by opening with an Arc-Pulse EMP warhead!',
-      'An EMP hit strips Aegis Shields and blacks out enemy power & defense lasers for 45 seconds.',
-      'Use FIRE MISSILE from your Silo or FLEET tab to choose warheads (EMP → Cluster or Nuclear) on the Sector Map target bar.',
+      'Missiles fly all the way to the target asteroid and plunge down onto its Colony Surface, where Point-Defense Lasers fire upward to intercept them mid-air. Lone HE rockets get shot down easily!',
+      'Strike smart by opening with an Arc-Pulse EMP warhead (stripping shields & blacking out enemy lasers for 45s) or launching a multi-missile saturation wave in the Missile Salvo Composer.',
+      'Use FIRE MISSILE on your Silo/FLEET tab (or MISSILE STRIKE on the target) to pick exact warhead counts and watch the descent live in Colony View!',
     ],
     failTip: 'You ran out of missiles before completing the EMP + heavy follow-up combo! Hit Retry and fire EMP first to disable their shields/lasers before launching Cluster or Nuclear.',
     defaultTab: 'sector',
@@ -159,11 +159,11 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     group: 'Defense',
     title: 'Defending Against Missiles',
     durationLabel: '~2 min',
-    shortDesc: 'A hostile Brak missile salvo is inbound! Deploy Point-Defense Lasers & an Aegis Shield Generator and survive the salvo.',
+    shortDesc: 'A hostile Brak missile salvo is inbound! Deploy Point-Defense Lasers & an Aegis Shield Generator and watch them shoot down descending warheads above your surface.',
     howItWorks: [
-      'Point-Defense Lasers automatically shoot down incoming missiles within range. Multiple lasers can stop armored Cluster and Nuclear warheads.',
-      'An Aegis Shield Generator projects a colony-wide barrier that absorbs missile damage before buildings get hit.',
-      'Pause right away (⏸), place a Point-Defense Laser and an Aegis Shield Generator on your surface, then unpause to watch your defenses intercept the salvo!',
+      'Incoming missiles fly to your asteroid and visibly plunge downward toward surface buildings. Operational Point-Defense Lasers automatically fire upward to shoot them down mid-air!',
+      'An Aegis Shield Generator projects a colony-wide barrier that absorbs any warheads that slip past your Point-Defense Lasers.',
+      'Pause right away (⏸), place a Point-Defense Laser and an Aegis Shield Generator on your Colony Surface, then unpause to watch your lasers intercept the descending salvo live!',
     ],
     failTip: 'Your defenses were not ready in time! Pause immediately at drill start, place both a Point-Defense Laser and an Aegis Shield Generator, then unpause.',
     defaultTab: 'sector',
@@ -176,7 +176,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'A Mauna raid is heading for your lightly defended frontier rock! Scramble reinforcements to join the orbital battle and repel the attack.',
     howItWorks: [
-      'When enemy raiders reach your colony, defenders scramble into orbit alongside surface Point-Defense Lasers and Aegis Shields (+25% with Cmdr. Halvor).',
+      'When enemy raiders reach your colony, defenders descend from orbit alongside surface Point-Defense Lasers and Aegis Shields (+25% with Cmdr. Halvor).',
       'Frontier-Rock starts under-defended while Main-Yard nearby has a full combat wing ready — and reinforcements even join an active battle live mid-fight!',
       'Transfer reinforcements from Main-Yard to Frontier-Rock using REINFORCE, then tap ⚔ WATCH BATTLE to watch your wing repel the Mauna raiders!',
     ],
@@ -235,6 +235,9 @@ function makeBaseDemoState(seed: number, sectorName: string): GameState {
   state.diplomaticInbox = [];
   state.pendingProposals = [];
   state.missiles = [];
+  state.surfaceMissiles = [];
+  state.surfaceBeams = [];
+  state.departingShips = [];
   state.fleets = [];
   state.battles = [];
   state.effects = [];
@@ -476,7 +479,7 @@ export function createDemoScenario(demoId: DemoId): {
       placeInitialBuilding(maunaHome, 'fusion_reactor', allocId(state, 'bld'));
       placeInitialBuilding(maunaHome, 'shield_gen', allocId(state, 'bld'));
       placeInitialBuilding(maunaHome, 'defense_laser', allocId(state, 'bld'));
-      placeInitialBuilding(maunaHome, 'defense_laser', allocId(state, 'bld'));
+      placeInitialBuilding(maunaHome, 'habitat_dome', allocId(state, 'bld'));
       recomputeColonyStats(maunaHome);
       maunaHome.shieldCurrent = maunaHome.shieldMax;
 
@@ -992,11 +995,13 @@ export function evaluateDemoSession(
       locateAsteroidId = target?.id ?? null;
       highlightSelector = '[data-action="start-missile-target"], [data-action="quick-missile-menu"]';
 
-      // Fail check: ran out of all missiles in stock, queue, and flight before completing
+      // Fail check: ran out of all missiles in stock, queue, space flight, and surface descent before completing
       const stockTotal = primary
         ? primary.missiles.standard + primary.missiles.emp + primary.missiles.cluster + primary.missiles.nuclear + primary.missileQueue.length
         : 0;
-      const inFlight = state.missiles.filter((m) => m.owner === 'player').length;
+      const inFlight =
+        state.missiles.filter((m) => m.owner === 'player').length +
+        (state.surfaceMissiles ?? []).filter((m) => m.owner === 'player').length;
       if (!primary || primary.owner !== 'player') {
         failReason = 'Your missile battery was lost.';
       } else if ((!empHit || !heavyHit) && stockTotal === 0 && inFlight === 0 && state.factions.player.credits < 220) {
@@ -1014,7 +1019,9 @@ export function evaluateDemoSession(
         primary?.buildings.some((b) => b.type === 'shield_gen' && b.buildProgress >= 1)
       );
       const shieldPct = builtShield ? null : buildingPct(primary, (b) => b.type === 'shield_gen');
-      const salvoCleared = state.missiles.filter((m) => m.targetAsteroidId === primary?.id).length === 0;
+      const salvoCleared =
+        state.missiles.filter((m) => m.targetAsteroidId === primary?.id).length === 0 &&
+        (state.surfaceMissiles ?? []).filter((m) => m.asteroidId === primary?.id).length === 0;
       const survived = Boolean(primary && primary.owner === 'player' && salvoCleared && builtLaser && builtShield);
 
       tasks = [

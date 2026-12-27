@@ -141,6 +141,8 @@ export interface Asteroid {
   thrusterTarget: { x: number; y: number } | null;
   // Fractional HP accumulator for Repair Facility ticks
   repairAccum?: number;
+  // Shield dome visual hit flash (0..1)
+  shieldHitFlash?: number;
 }
 
 export interface MissileInFlight {
@@ -155,6 +157,24 @@ export interface MissileInFlight {
   vy: number;
   speed: number;
   hp: number;
+}
+
+export interface SurfaceMissileEntity {
+  id: string;
+  owner: FactionId;
+  warhead: WarheadType;
+  asteroidId: string;
+  x: number;
+  y: number;
+  z: number;
+  startX: number;
+  startY: number;
+  startZ: number;
+  targetX: number;
+  targetY: number;
+  descentSpeed: number;
+  hp: number;
+  maxHp: number;
 }
 
 export interface FleetInFlight {
@@ -177,6 +197,8 @@ export interface BattleShipEntity {
   shipClass: ShipClass;
   x: number; // asteroid grid coordinates (-1.5 .. gridSize + 0.5)
   y: number;
+  z?: number; // current orbital altitude (descends from ~96/115 down to combat 54)
+  targetZ?: number;
   vx: number;
   vy: number;
   angle: number;
@@ -194,6 +216,25 @@ export interface BattleBeam {
   toY: number;
   toZ: number;
   color: string;
+  age: number;
+  duration: number;
+}
+
+export interface SurfaceBeam extends BattleBeam {
+  asteroidId: string;
+}
+
+export interface DepartingShipEntity {
+  id: string;
+  asteroidId: string;
+  owner: FactionId;
+  shipClass: ShipClass;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
   age: number;
   duration: number;
 }
@@ -217,6 +258,7 @@ export interface VisualEffect {
   asteroidId?: string;
   x: number;
   y: number;
+  z?: number;
   tx?: number;
   ty?: number;
   color: string;
@@ -345,6 +387,9 @@ export interface GameState {
   factions: Record<FactionId, FactionState>;
   asteroids: Asteroid[];
   missiles: MissileInFlight[];
+  surfaceMissiles: SurfaceMissileEntity[];
+  surfaceBeams: SurfaceBeam[];
+  departingShips: DepartingShipEntity[];
   fleets: FleetInFlight[];
   battles: ActiveBattle[];
   effects: VisualEffect[];

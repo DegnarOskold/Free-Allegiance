@@ -188,6 +188,15 @@ export function importSaveFromJson(raw: string): { ok: boolean; state?: GameStat
     if (!Array.isArray(s.battles)) {
       s.battles = [];
     }
+    if (!Array.isArray(s.surfaceMissiles)) {
+      s.surfaceMissiles = [];
+    }
+    if (!Array.isArray(s.surfaceBeams)) {
+      s.surfaceBeams = [];
+    }
+    if (!Array.isArray(s.departingShips)) {
+      s.departingShips = [];
+    }
     if (!Array.isArray(s.pendingProposals)) {
       s.pendingProposals = [];
     }

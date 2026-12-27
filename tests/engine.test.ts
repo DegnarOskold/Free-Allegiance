@@ -10,9 +10,11 @@ import {
   getFactionColonies,
   hireAdvisor,
   launchMissile,
+  launchMissileWave,
   placeBuilding,
   queueMissile,
   queueShip,
+  redirectFleet,
   resolvePendingProposal,
   retreatFromBattle,
   sellOre,
@@ -369,5 +371,118 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
 
     deleteSaveSlot(AUTOSAVE_SLOT, storage);
     expect(listSaveSlots(storage)[AUTOSAVE_SLOT]).toBeNull();
+  });
+
+  it('flies missiles to the target asteroid without deep-space interception, engages them on surface descent, and lets multi-missile waves overwhelm defenses', () => {
+    const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 414 });
+    const home = getFactionColonies(state, 'player')[0];
+    const enemy = getFactionColonies(state, 'brak')[0];
+    enemy.x = home.x + 120;
+    enemy.y = home.y;
+    enemy.shieldCurrent = 0;
+    enemy.shieldMax = 0;
+    // Give enemy exactly 1 online Point-Defense Laser
+    enemy.buildings = enemy.buildings.filter((b) => b.type !== 'defense_laser');
+    const laserTile = enemy.tiles.find((t) => (t.terrain === 'rock' || t.terrain === 'vein') && !t.buildingId)!;
+    enemy.buildings.push({
+      id: 'bld_test_laser',
+      type: 'defense_laser',
+      x: laserTile.x,
+      y: laserTile.y,
+      hp: 110,
+      maxHp: 110,
+      buildProgress: 1,
+      enabled: true,
+      cooldown: 0,
+      empDisabledTimer: 0,
+    });
+    laserTile.buildingId = 'bld_test_laser';
+    home.missiles = { standard: 4, emp: 0, cluster: 0, nuclear: 0 };
+
+    // 1. Single HE missile reaches the asteroid (no space interception!), enters surface descent, and is shot down mid-air before damaging buildings
+    const hpBeforeSingle = enemy.buildings.reduce((acc, b) => acc + b.hp, 0);
+    expect(launchMissile(state, home.id, enemy.id, 'standard', 'player').ok).toBe(true);
+    let sawSurfaceDescent = false;
+    let sawSurfaceBeam = false;
+    for (let i = 0; i < 140; i++) {
+      tickGame(state, 0.1);
+      if (state.surfaceMissiles.length > 0) sawSurfaceDescent = true;
+      if (state.surfaceBeams.length > 0) sawSurfaceBeam = true;
+      if (state.missiles.length === 0 && state.surfaceMissiles.length === 0) break;
+    }
+    expect(sawSurfaceDescent).toBe(true);
+    expect(sawSurfaceBeam).toBe(true);
+    expect(enemy.buildings.reduce((acc, b) => acc + b.hp, 0)).toBe(hpBeforeSingle);
+
+    // 2. Coordinated 3-missile wave overwhelms the single Point-Defense Laser and damages surface buildings
+    state.factions.brak.credits = 0;
+    const targetIds = new Set(enemy.buildings.map((b) => b.id));
+    const hpBefore = enemy.buildings.filter((b) => targetIds.has(b.id)).reduce((acc, b) => acc + b.hp, 0);
+    const waveRes = launchMissileWave(state, home.id, enemy.id, { standard: 3 }, 'player');
+    expect(waveRes.ok).toBe(true);
+    expect(state.missiles.length).toBe(3);
+
+    for (let i = 0; i < 160; i++) {
+      tickGame(state, 0.1);
+      if (state.missiles.length === 0 && state.surfaceMissiles.length === 0) break;
+    }
+    const hpAfter = enemy.buildings.filter((b) => targetIds.has(b.id)).reduce((acc, b) => acc + b.hp, 0);
+    expect(hpAfter).toBeLessThan(hpBefore);
+  });
+
+  it('supports mid-flight redirection of in-transit fleets and spawns orbital departure + combat descent animations', () => {
+    const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 515 });
+    const home = getFactionColonies(state, 'player')[0];
+    const enemy = getFactionColonies(state, 'brak')[0];
+    const outpost = state.asteroids.find((a) => a.owner === null)!;
+    outpost.owner = 'player';
+    outpost.x = home.x + 150;
+    outpost.y = home.y;
+    enemy.x = home.x;
+    enemy.y = home.y + 120;
+    enemy.shieldCurrent = 0;
+    enemy.shieldMax = 0;
+    enemy.stationedShips = { scout: 0, colony_ship: 0, interceptor: 1, frigate: 0 };
+
+    home.stationedShips = { scout: 1, colony_ship: 0, interceptor: 3, frigate: 0 };
+
+    // 1. Dispatch fleet toward friendly outpost -> departing orbital ships animate off-screen
+    const dispRes = dispatchFleet(state, home.id, outpost.id, 'reinforce', { interceptor: 3 });
+    expect(dispRes.ok).toBe(true);
+    expect(state.departingShips.length).toBeGreaterThan(0);
+
+    // Advance slightly so fleet is mid-flight
+    for (let i = 0; i < 15; i++) tickGame(state, 0.1);
+    const fleet = state.fleets.find((f) => f.owner === 'player')!;
+    expect(fleet).toBeTruthy();
+    expect(fleet.targetAsteroidId).toBe(outpost.id);
+
+    // 2. Redirect mid-flight to Brak colony -> mission automatically switches to 'attack'
+    const redirRes = redirectFleet(state, fleet.id, enemy.id, 'player');
+    expect(redirRes.ok).toBe(true);
+    expect(fleet.targetAsteroidId).toBe(enemy.id);
+    expect(fleet.mission).toBe('attack');
+
+    // 3. Wait until redirected fleet arrives and starts battle; defending ships start in high orbit (~92) and descend to combat altitude (54)
+    let sawHighOrbitStart = false;
+    for (let i = 0; i < 180; i++) {
+      tickGame(state, 0.1);
+      if (state.battles.length > 0) {
+        const defShip = state.battles[0].ships.find((s) => s.owner === 'brak');
+        if (defShip && (defShip.z ?? 54) > 70) sawHighOrbitStart = true;
+        break;
+      }
+    }
+    expect(state.battles.length).toBe(1);
+    expect(sawHighOrbitStart).toBe(true);
+
+    // Tick 2.5 seconds -> ship altitude descends smoothly toward 54
+    state.speed = 1;
+    for (let i = 0; i < 25; i++) tickGame(state, 0.1);
+    const btl = state.battles[0];
+    if (btl) {
+      const anyShip = btl.ships.find((s) => s.hp > 0);
+      if (anyShip) expect(anyShip.z ?? 54).toBeLessThan(70);
+    }
   });
 });

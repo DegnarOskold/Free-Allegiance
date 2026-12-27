@@ -47,6 +47,7 @@ import type {
   DiplomaticActionType,
   EspionageOpType,
   FactionId,
+  FleetInFlight,
   GameState,
   SectorSize,
   ShipClass,
@@ -215,12 +216,14 @@ export function renderAsteroidInspector(
   const oreRows = renderAsteroidMineralsPanel(ast);
 
   const battleHere = (state.battles ?? []).find((b) => b.asteroidId === ast.id) ?? null;
+  const fallingHere = (state.surfaceMissiles ?? []).filter((m) => m.asteroidId === ast.id);
   const battleAtkCount = battleHere
     ? battleHere.ships.filter((s) => s.owner === battleHere.attackerFaction && s.hp > 0).length
     : 0;
   const battleDefCount = battleHere
     ? battleHere.ships.filter((s) => s.owner === battleHere.defenderFaction && s.hp > 0).length
     : 0;
+  const combatHere = Boolean(battleHere || fallingHere.length > 0);
 
   return `
     <div class="panel-section inset-box">
@@ -229,8 +232,8 @@ export function renderAsteroidInspector(
           <span class="section-title" style="color:${ownerFaction ? ownerFaction.color : '#cbd5e1'}">${escapeHtml(ast.name)}</span>
           <div class="text-dim mono" style="font-size:11px;">${rock.name} • ${ast.gridSize}×${ast.gridSize}</div>
         </div>
-        <span class="tag ${battleHere ? 'tag-war' : ast.owner && ast.owner !== 'player' && state.factions[ast.owner].treatyWithPlayer === 'war' ? 'tag-war' : ''}">
-          ${battleHere ? '⚔ ORBITAL BATTLE' : ownerFaction ? escapeHtml(ownerFaction.name) : 'UNCLAIMED'}
+        <span class="tag ${combatHere ? 'tag-war' : ast.owner && ast.owner !== 'player' && state.factions[ast.owner].treatyWithPlayer === 'war' ? 'tag-war' : ''}">
+          ${battleHere ? '⚔ ORBITAL BATTLE' : fallingHere.length > 0 ? `▼ MISSILE×${fallingHere.length}` : ownerFaction ? escapeHtml(ownerFaction.name) : 'UNCLAIMED'}
         </span>
       </div>
 
@@ -239,7 +242,11 @@ export function renderAsteroidInspector(
           ? `<div class="battle-live-bar">
               <span><strong>${escapeHtml(state.factions[battleHere.attackerFaction].name)}</strong> (${battleAtkCount}) vs <strong>${escapeHtml(state.factions[battleHere.defenderFaction].name)}</strong> (${battleDefCount})</span>
             </div>`
-          : ''
+          : fallingHere.length > 0
+            ? `<div class="battle-live-bar">
+                <span>▼ ${fallingHere.length} WARHEAD${fallingHere.length > 1 ? 'S' : ''} DESCENDING ON SURFACE</span>
+              </div>`
+            : ''
       }
 
       ${
@@ -265,23 +272,23 @@ export function renderAsteroidInspector(
           isPlayer
             ? (() => {
                 const canReinforceHere = playerColonies.some(
-                  (c) => c.id !== ast.id && c.stationedShips.interceptor + c.stationedShips.frigate > 0
+                  (c) => c.id !== ast.id && c.stationedShips.scout + c.stationedShips.colony_ship + c.stationedShips.interceptor + c.stationedShips.frigate > 0
                 );
-                return `<button class="btn ${battleHere ? 'btn-danger' : 'btn-primary'}" data-action="${battleHere ? 'watch-battle' : 'enter-colony'}" data-id="${ast.id}">${battleHere ? '⚔ WATCH BATTLE' : 'SURFACE VIEW'}</button>
+                return `<button class="btn ${combatHere ? 'btn-danger' : 'btn-primary'}" data-action="${combatHere ? 'watch-battle' : 'enter-colony'}" data-id="${ast.id}">${battleHere ? '⚔ WATCH BATTLE' : fallingHere.length > 0 ? '▼ WATCH DEFENSE' : 'SURFACE VIEW'}</button>
                    <button class="btn ${hasEngineHere ? 'btn-amber' : ''}" data-action="start-thruster-target" data-id="${ast.id}" ${hasEngineHere ? '' : 'disabled'}>${ast.thrusterTarget ? 'RE-AIM THRUST' : 'AIM THRUSTER'}</button>
                    ${ast.thrusterTarget ? `<button class="btn btn-sm" data-action="stop-thruster" data-id="${ast.id}">CUT ENGINES</button>` : ''}
                    ${canReinforceHere ? `<button class="btn btn-green btn-sm" data-action="quick-reinforce" data-id="${ast.id}">REINFORCE HERE</button>` : ''}
                    <button class="btn btn-sm" data-action="open-tab" data-tab="fleets">HANGAR & SILOS</button>`;
               })()
             : `
-               ${battleHere ? `<button class="btn btn-danger" data-action="watch-battle" data-id="${ast.id}">⚔ WATCH BATTLE</button>` : ''}
+               ${combatHere ? `<button class="btn btn-danger" data-action="watch-battle" data-id="${ast.id}">${battleHere ? '⚔ WATCH BATTLE' : '▼ WATCH STRIKE'}</button>` : ''}
                ${battleHere && battleHere.attackerFaction === 'player' ? `<button class="btn btn-amber" data-action="retreat-battle" data-id="${ast.id}">RETREAT FLEET</button>` : ''}
                ${!ast.scannedByPlayer ? `<button class="btn btn-primary" data-action="quick-scout" data-id="${ast.id}" ${hasScoutAnywhere ? '' : 'disabled'}>SEND SCOUT</button>` : ''}
                ${ast.owner === null ? `<button class="btn btn-green" data-action="quick-colonize" data-id="${ast.id}" ${hasColShipAnywhere ? '' : 'disabled'}>COLONIZE</button>` : ''}
                ${ast.owner !== null ? `<button class="btn btn-danger" data-action="quick-missile-menu" data-id="${ast.id}" ${hasSiloAnywhere ? '' : 'disabled'}>FIRE MISSILE</button>` : ''}
                ${ast.owner !== null ? `<button class="btn btn-amber" data-action="quick-attack" data-id="${ast.id}" ${hasAttackShipAnywhere ? '' : 'disabled'}>RAID FLEET</button>` : ''}
                ${ast.owner !== null ? `<button class="btn" data-action="open-espionage-target" data-id="${ast.id}">ESPIONAGE</button>` : ''}
-               ${ast.owner !== null && hasIntel && !battleHere ? `<button class="btn btn-sm" data-action="enter-colony" data-id="${ast.id}">RECON SURFACE</button>` : ''}
+               ${ast.owner !== null && hasIntel && !combatHere ? `<button class="btn btn-sm" data-action="enter-colony" data-id="${ast.id}">RECON SURFACE</button>` : ''}
               `
         }
       </div>
@@ -884,9 +891,9 @@ export function renderFleetsOverlay(state: GameState): string {
         </div>
 
         <div class="panel-section inset-box">
-          <div class="section-header"><span class="section-title">Active Sector Contacts (${activeFleets.length} Fleets • ${activeMissiles.length} Missiles)</span></div>
+          <div class="section-header"><span class="section-title">Active Sector Contacts (${activeFleets.length} Fleets • ${activeMissiles.length + (state.surfaceMissiles ?? []).length} Missiles)</span></div>
           ${
-            activeFleets.length === 0 && activeMissiles.length === 0
+            activeFleets.length === 0 && activeMissiles.length === 0 && (state.surfaceMissiles ?? []).length === 0
               ? '<div class="text-dim mono">No active ships or ordnance in transit.</div>'
               : `
                 ${activeFleets
@@ -896,7 +903,20 @@ export function renderFleetsOverlay(state: GameState): string {
                     const cnt = flt.ships.scout + flt.ships.colony_ship + flt.ships.interceptor + flt.ships.frigate;
                     return `<div class="row-between mono" style="font-size:12px;">
                       <span style="color:${f.color}">[${f.name}] ${flt.mission.toUpperCase()} (${cnt} ships) → ${escapeHtml(target?.name ?? 'Unknown')}</span>
-                      <button class="btn btn-sm" data-action="focus-asteroid" data-id="${flt.targetAsteroidId}">LOCATE</button>
+                      <div class="row" style="gap:4px;flex-wrap:nowrap;">
+                        ${flt.owner === 'player' ? `<button class="btn btn-sm btn-primary" data-action="start-redirect-fleet" data-fleet="${flt.id}">REDIRECT</button>` : ''}
+                        <button class="btn btn-sm" data-action="focus-asteroid" data-id="${flt.targetAsteroidId}">LOCATE</button>
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+                ${(state.surfaceMissiles ?? [])
+                  .map((sm) => {
+                    const target = state.asteroids.find((a) => a.id === sm.asteroidId);
+                    const f = state.factions[sm.owner];
+                    return `<div class="row-between mono" style="font-size:12px;">
+                      <span class="text-red">[DESCENDING • ${WARHEADS[sm.warhead].short}] ${f.name} ▼ ${escapeHtml(target?.name ?? 'Unknown')}</span>
+                      <button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${sm.asteroidId}">WATCH LIVE</button>
                     </div>`;
                   })
                   .join('')}
@@ -1176,13 +1196,14 @@ export function renderHelpOverlay(): string {
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">6. Live Surface Battles, Fleets, Missiles &amp; Engines</span></div>
+          <div class="section-header"><span class="section-title">6. Live Surface Combat, Missiles, Orbital Ships &amp; Engines</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Live Orbital Surface Battles:</strong> Fleet engagements play out in real time above the isometric Colony Surface! Tap <strong>⚔ WATCH BATTLE</strong> on any contested asteroid to view ships dogfighting, Point-Defense Lasers firing upward into orbit, and Aegis Shields flashing on impact. Reinforcing fleets join live mid-fight, and attacking commanders can tap <strong>RETREAT</strong> to withdraw surviving ships.</li>
-              <li><strong>Point-Defense &amp; Shields:</strong> Operational <strong>Point-Defense Lasers</strong> automatically shoot down incoming missiles in range and fire upward at raiding fleets. <strong>Aegis Shield Generators</strong> project a rechargeable barrier that absorbs damage before buildings take hits. <strong>EMP</strong> temporarily strips shields and disables lasers/power!</li>
+              <li><strong>Stationed Orbital Ships &amp; Live Surface Battles:</strong> Ships stationed at a colony hold visible high orbit above its Colony Surface. When dispatched elsewhere they break orbit and fly off; when battle erupts, defenders smoothly descend to combat altitude to engage raiders live! Tap <strong>⚔ WATCH BATTLE</strong> to watch dogfights, send reinforcements mid-fight, or tap <strong>RETREAT</strong> to withdraw attackers.</li>
+              <li><strong>Surface-View Missile Defense &amp; Saturation Waves:</strong> Missiles fly all the way to the target asteroid and visibly plunge downward onto its Colony Surface, where operational <strong>Point-Defense Lasers</strong> fire upward to shoot them down mid-air. <strong>Aegis Shields</strong> absorb any warheads that leak through. Use the <strong>Missile Salvo Composer</strong> to launch multi-missile waves simultaneously to overwhelm enemy point-defense lasers, or open with an <strong>EMP</strong> to knock shields &amp; lasers offline!</li>
+              <li><strong>Custom Fleet Composer &amp; Mid-Flight Redirect:</strong> Whenever you reinforce or raid, pick exact counts of Scouts, Transports, Interceptors, and Frigates. Tap any friendly fleet in transit on the Sector Map (or click <strong>REDIRECT</strong> in the FLEET tab) to inspect its ETA and reroute it to a new destination mid-flight!</li>
               <li><strong>Capturing vs Destroying Colonies:</strong> Winning an orbital fleet raid breaks colony defenses and <strong>captures the enemy asteroid intact</strong>. Destroying an enemy's Command Hub via missiles or kinetic collisions wipes out the colony completely.</li>
-              <li><strong>Mass-Driver Asteroid Engines:</strong> License Mass-Driver Thrusters and build an Engine to steer your entire asteroid across the Sector Map. You can pull rich colonies closer together—or <strong>ram an asteroid at high velocity into a rival colony</strong> for massive kinetic shockwave damage and terrain cratering!</li>
+              <li><strong>Mass-Driver Asteroid Engines:</strong> License Mass-Driver Thrusters and build an Engine to steer your entire asteroid across the Sector Map—or <strong>ram an asteroid at high velocity into a rival colony</strong> for massive kinetic shockwave damage!</li>
             </ul>
           </div>
           <div class="section-header" style="margin-top:4px;"><span class="section-title">Starship Classes (Orbital Shipyard)</span></div>
@@ -1528,5 +1549,309 @@ export function renderDemoOutcomeModal(def: DemoDefinition, session: ActiveDemoS
     </div>
   `;
 }
+
+export interface FleetComposerDraft {
+  fromAsteroidId: string;
+  targetAsteroidId: string | null;
+  mission: 'scout' | 'colonize' | 'attack' | 'reinforce';
+  ships: Record<ShipClass, number>;
+}
+
+export interface MissileSalvoDraft {
+  fromAsteroidId: string;
+  targetAsteroidId: string | null;
+  warheads: Record<WarheadType, number>;
+}
+
+export function renderFleetInspector(state: GameState, fleet: FleetInFlight): string {
+  const target = state.asteroids.find((a) => a.id === fleet.targetAsteroidId);
+  const f = state.factions[fleet.owner];
+  const dist = target ? Math.max(0, Math.hypot(target.x - fleet.x, target.y - fleet.y) - target.radius) : 0;
+  const etaSec = fleet.speed > 0 ? Math.ceil(dist / fleet.speed) : 0;
+  const totalShips =
+    fleet.ships.scout + fleet.ships.colony_ship + fleet.ships.interceptor + fleet.ships.frigate;
+
+  const shipLines = (['frigate', 'interceptor', 'colony_ship', 'scout'] as ShipClass[])
+    .filter((cls) => fleet.ships[cls] > 0)
+    .map(
+      (cls) => `<div class="kv-cell steel-panel">
+        <span class="kv-k">${SHIPS[cls].name.toUpperCase()}</span>
+        <span class="kv-v text-cyan">×${fleet.ships[cls]}</span>
+      </div>`
+    )
+    .join('');
+
+  return `
+    <div class="panel-section inset-box" style="border-color:var(--amber);">
+      <div class="section-header">
+        <div>
+          <span class="section-title text-amber">IN-TRANSIT FLEET (${totalShips})</span>
+          <div class="text-dim mono" style="font-size:11px;color:${f.color}">${escapeHtml(f.name)} • SPD ${fleet.speed} u/s</div>
+        </div>
+        <span class="tag tag-amber">${fleet.mission.toUpperCase()}</span>
+      </div>
+      <div class="kv-grid">
+        <div class="kv-cell steel-panel"><span class="kv-k">DESTINATION</span><span class="kv-v">${escapeHtml(target?.name ?? 'Unknown')}</span></div>
+        <div class="kv-cell steel-panel"><span class="kv-k">ETA (AT 1×)</span><span class="kv-v text-cyan">~${etaSec}s</span></div>
+        ${shipLines}
+      </div>
+      ${
+        fleet.owner === 'player'
+          ? `<div class="action-grid">
+              <button class="btn btn-primary" data-action="start-redirect-fleet" data-fleet="${fleet.id}">REDIRECT FLEET</button>
+              <button class="btn" data-action="focus-asteroid" data-id="${fleet.targetAsteroidId}">VIEW TARGET</button>
+            </div>`
+          : ''
+      }
+    </div>
+  `;
+}
+
+export function renderFleetComposerModal(state: GameState, draft: FleetComposerDraft): string {
+  const playerColonies = getFactionColonies(state, 'player');
+  const origin = playerColonies.find((c) => c.id === draft.fromAsteroidId) ?? playerColonies[0];
+  if (!origin) return '';
+
+  const shipClasses: ShipClass[] = ['frigate', 'interceptor', 'colony_ship', 'scout'];
+  let totalSelected = 0;
+  let minSpeed = 999;
+  let totalAtk = 0;
+  for (const cls of shipClasses) {
+    const qty = Math.min(origin.stationedShips[cls], Math.max(0, draft.ships[cls] ?? 0));
+    totalSelected += qty;
+    if (qty > 0) {
+      minSpeed = Math.min(minSpeed, SHIPS[cls].speed);
+      totalAtk += SHIPS[cls].attack * qty;
+    }
+  }
+
+  const validOrigins = playerColonies.filter(
+    (c) =>
+      c.id !== draft.targetAsteroidId &&
+      c.stationedShips.scout + c.stationedShips.colony_ship + c.stationedShips.interceptor + c.stationedShips.frigate > 0
+  );
+
+  const validTargets = state.asteroids.filter((a) => {
+    if (a.id === origin.id) return false;
+    if (draft.mission === 'reinforce') return a.owner === 'player';
+    if (draft.mission === 'colonize') return a.owner === null;
+    if (draft.mission === 'attack') return a.owner !== null && a.owner !== 'player';
+    return true;
+  });
+
+  const selectedTarget = draft.targetAsteroidId
+    ? state.asteroids.find((a) => a.id === draft.targetAsteroidId) ?? null
+    : null;
+
+  const missionTitle =
+    draft.mission === 'reinforce'
+      ? 'COMPOSE REINFORCEMENT FLEET'
+      : draft.mission === 'attack'
+        ? 'COMPOSE STRIKE FLEET'
+        : draft.mission === 'colonize'
+          ? 'COMPOSE COLONIZATION FLEET'
+          : 'COMPOSE SCOUT WING';
+
+  const rowsHtml = shipClasses
+    .map((cls) => {
+      const avail = origin.stationedShips[cls];
+      const cur = Math.min(avail, Math.max(0, draft.ships[cls] ?? 0));
+      const sd = SHIPS[cls];
+      return `<div class="stepper-row inset-box">
+        <div style="flex:1;min-width:0;">
+          <div class="mono" style="font-size:12px;font-weight:700;">${sd.name} <span class="text-dim">(Avail: ${avail})</span></div>
+          <div class="text-dim mono" style="font-size:10.5px;">ATK ${sd.attack} • HP ${sd.hp} • SPD ${sd.speed}</div>
+        </div>
+        <div class="row" style="gap:4px;flex-wrap:nowrap;">
+          <button class="btn btn-sm stepper-btn" data-action="fleet-draft-step" data-ship="${cls}" data-delta="-1" ${cur <= 0 ? 'disabled' : ''}>−</button>
+          <span class="mono text-amber" style="min-width:22px;text-align:center;font-weight:700;">${cur}</span>
+          <button class="btn btn-sm stepper-btn" data-action="fleet-draft-step" data-ship="${cls}" data-delta="1" ${cur >= avail ? 'disabled' : ''}>+</button>
+          <button class="btn btn-sm" data-action="fleet-draft-set" data-ship="${cls}" data-val="${avail}" ${avail === 0 || cur === avail ? 'disabled' : ''}>MAX</button>
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  return `
+    <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
+      <div class="title-card steel-panel" style="max-width:480px;max-height:88dvh;overflow-y:auto;">
+        <div class="section-header">
+          <span class="section-title" style="font-size:14px;">${missionTitle}</span>
+          <span class="tag tag-amber">${draft.mission.toUpperCase()}</span>
+        </div>
+
+        <div class="col" style="gap:6px;">
+          ${
+            validOrigins.length > 1
+              ? `<div class="row-between mono" style="font-size:11px;">
+                  <span class="text-dim">LAUNCH FROM:</span>
+                  <select id="fleet-draft-origin" class="btn btn-sm" style="flex:1;max-width:250px;">
+                    ${validOrigins
+                      .map((c) => `<option value="${c.id}" ${c.id === origin.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
+                      .join('')}
+                  </select>
+                </div>`
+              : `<div class="mono text-dim" style="font-size:11px;">LAUNCH FROM: <strong class="text-cyan">${escapeHtml(origin.name)}</strong></div>`
+          }
+
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">DESTINATION:</span>
+            <select id="fleet-draft-target" class="btn btn-sm" style="flex:1;max-width:250px;">
+              <option value="">-- Pick on Sector Map --</option>
+              ${validTargets
+                .map(
+                  (a) =>
+                    `<option value="${a.id}" ${selectedTarget?.id === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.owner ? ` (${escapeHtml(state.factions[a.owner].name)})` : ' (Unclaimed)'}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="col" style="gap:6px;">
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">SELECT SHIPS TO INCLUDE</span>
+            <div class="row" style="gap:4px;">
+              <button class="btn btn-sm" data-action="fleet-draft-all">ALL SHIPS</button>
+              <button class="btn btn-sm" data-action="fleet-draft-clear">CLEAR</button>
+            </div>
+          </div>
+          ${rowsHtml}
+        </div>
+
+        <div class="kv-grid">
+          <div class="kv-cell inset-box"><span class="kv-k">SELECTED SHIPS</span><span class="kv-v text-amber">${totalSelected}</span></div>
+          <div class="kv-cell inset-box"><span class="kv-k">WING SPEED / ATK</span><span class="kv-v text-cyan">${totalSelected > 0 ? `${minSpeed} u/s • ${totalAtk}` : '—'}</span></div>
+        </div>
+
+        <div class="row">
+          <button class="btn" style="flex:0.8;" data-action="close-fleet-composer">CANCEL</button>
+          <button class="btn btn-primary" style="flex:1;" data-action="fleet-draft-pick-map" ${totalSelected === 0 ? 'disabled' : ''}>PICK ON MAP</button>
+          ${
+            selectedTarget
+              ? `<button class="btn btn-green" style="flex:1.2;" data-action="fleet-draft-launch" ${totalSelected === 0 ? 'disabled' : ''}>LAUNCH (${totalSelected})</button>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDraft): string {
+  const armedColonies = getFactionColonies(state, 'player').filter(
+    (c) =>
+      c.buildings.some((b) => b.type === 'missile_silo' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0) &&
+      c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear > 0
+  );
+  const origin = armedColonies.find((c) => c.id === draft.fromAsteroidId) ?? armedColonies[0];
+  if (!origin) return '';
+
+  const warheads: WarheadType[] = ['emp', 'standard', 'cluster', 'nuclear'];
+  let totalSelected = 0;
+  let totalHp = 0;
+  let totalDmg = 0;
+  for (const w of warheads) {
+    const qty = Math.min(origin.missiles[w], Math.max(0, draft.warheads[w] ?? 0));
+    totalSelected += qty;
+    totalHp += WARHEADS[w].hp * qty;
+    totalDmg += WARHEADS[w].damage * qty;
+  }
+
+  const validTargets = state.asteroids.filter((a) => a.id !== origin.id && a.owner !== 'player');
+  const selectedTarget = draft.targetAsteroidId
+    ? state.asteroids.find((a) => a.id === draft.targetAsteroidId) ?? null
+    : null;
+
+  const rowsHtml = warheads
+    .map((w) => {
+      const avail = origin.missiles[w];
+      const cur = Math.min(avail, Math.max(0, draft.warheads[w] ?? 0));
+      const wd = WARHEADS[w];
+      return `<div class="stepper-row inset-box">
+        <div style="flex:1;min-width:0;">
+          <div class="mono" style="font-size:12px;font-weight:700;color:${wd.color};">${wd.name} <span class="text-dim">(Stock: ${avail})</span></div>
+          <div class="text-dim mono" style="font-size:10.5px;">DMG ${wd.damage} • ARMOR ${wd.hp} HP${wd.empSeconds > 0 ? ` • EMP ${wd.empSeconds}s` : ''}</div>
+        </div>
+        <div class="row" style="gap:4px;flex-wrap:nowrap;">
+          <button class="btn btn-sm stepper-btn" data-action="missile-draft-step" data-warhead="${w}" data-delta="-1" ${cur <= 0 ? 'disabled' : ''}>−</button>
+          <span class="mono text-amber" style="min-width:22px;text-align:center;font-weight:700;">${cur}</span>
+          <button class="btn btn-sm stepper-btn" data-action="missile-draft-step" data-warhead="${w}" data-delta="1" ${cur >= avail ? 'disabled' : ''}>+</button>
+          <button class="btn btn-sm" data-action="missile-draft-set" data-warhead="${w}" data-val="${avail}" ${avail === 0 || cur === avail ? 'disabled' : ''}>ALL</button>
+        </div>
+      </div>`;
+    })
+    .join('');
+
+  return `
+    <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
+      <div class="title-card steel-panel" style="max-width:480px;max-height:88dvh;overflow-y:auto;">
+        <div class="section-header">
+          <span class="section-title text-red" style="font-size:14px;">COMPOSE MISSILE WAVE SALVO</span>
+          <span class="tag tag-war">SATURATION STRIKE</span>
+        </div>
+
+        <div class="text-dim" style="font-size:12px;line-height:1.35;">
+          Launch multiple warheads together as a single coordinated wave to overwhelm surface Point-Defense Lasers.
+        </div>
+
+        <div class="col" style="gap:6px;">
+          ${
+            armedColonies.length > 1
+              ? `<div class="row-between mono" style="font-size:11px;">
+                  <span class="text-dim">LAUNCH SILO:</span>
+                  <select id="missile-draft-origin" class="btn btn-sm" style="flex:1;max-width:250px;">
+                    ${armedColonies
+                      .map((c) => `<option value="${c.id}" ${c.id === origin.id ? 'selected' : ''}>${escapeHtml(c.name)}</option>`)
+                      .join('')}
+                  </select>
+                </div>`
+              : `<div class="mono text-dim" style="font-size:11px;">LAUNCH SILO: <strong class="text-cyan">${escapeHtml(origin.name)}</strong></div>`
+          }
+
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">TARGET:</span>
+            <select id="missile-draft-target" class="btn btn-sm" style="flex:1;max-width:250px;">
+              <option value="">-- Pick on Sector Map --</option>
+              ${validTargets
+                .map(
+                  (a) =>
+                    `<option value="${a.id}" ${selectedTarget?.id === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.owner ? ` (${escapeHtml(state.factions[a.owner].name)})` : ' (Unclaimed)'}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="col" style="gap:6px;">
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">WARHEADS IN WAVE</span>
+            <div class="row" style="gap:4px;">
+              <button class="btn btn-sm btn-danger" data-action="missile-draft-all">FULL SALVO</button>
+              <button class="btn btn-sm" data-action="missile-draft-clear">CLEAR</button>
+            </div>
+          </div>
+          ${rowsHtml}
+        </div>
+
+        <div class="kv-grid">
+          <div class="kv-cell inset-box"><span class="kv-k">WAVE SIZE</span><span class="kv-v text-red">${totalSelected} MISSILE${totalSelected === 1 ? '' : 'S'}</span></div>
+          <div class="kv-cell inset-box"><span class="kv-k">ARMOR / PAYLOAD</span><span class="kv-v text-amber">${totalHp} HP • ${totalDmg} DMG</span></div>
+        </div>
+
+        <div class="row">
+          <button class="btn" style="flex:0.8;" data-action="close-missile-composer">CANCEL</button>
+          <button class="btn btn-primary" style="flex:1;" data-action="missile-draft-pick-map" ${totalSelected === 0 ? 'disabled' : ''}>PICK ON MAP</button>
+          ${
+            selectedTarget
+              ? `<button class="btn btn-danger" style="flex:1.2;" data-action="missile-draft-launch" ${totalSelected === 0 ? 'disabled' : ''}>FIRE WAVE (${totalSelected})</button>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 
 

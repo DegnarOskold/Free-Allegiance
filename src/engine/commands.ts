@@ -19,6 +19,7 @@ import type {
   DiplomaticFactor,
   EspionageOpType,
   FactionId,
+  FleetInFlight,
   GameState,
   OreBag,
   OreType,
@@ -578,6 +579,118 @@ export function launchMissile(
   };
 }
 
+export function launchMissileWave(
+  state: GameState,
+  fromAsteroidId: string,
+  targetAsteroidId: string,
+  warheads: Partial<Record<WarheadType, number>>,
+  factionId: FactionId = 'player'
+): CommandResult {
+  if (fromAsteroidId === targetAsteroidId) {
+    return { ok: false, message: 'Cannot fire on your own launch site.' };
+  }
+  const from = state.asteroids.find((a) => a.id === fromAsteroidId);
+  const target = state.asteroids.find((a) => a.id === targetAsteroidId);
+  if (!from || !target) return { ok: false, message: 'Invalid launch or target asteroid.' };
+  if (from.owner !== factionId) return { ok: false, message: 'You do not control the launch colony.' };
+
+  const readySilo = from.buildings.find(
+    (b) =>
+      b.type === 'missile_silo' &&
+      b.buildProgress >= 1 &&
+      b.enabled &&
+      b.empDisabledTimer <= 0 &&
+      from.empStormTimer <= 0
+  );
+  if (!readySilo) return { ok: false, message: 'No operational Missile Silo online.' };
+
+  const order: WarheadType[] = ['emp', 'standard', 'cluster', 'nuclear'];
+  const manifest: Record<WarheadType, number> = {
+    standard: Math.max(0, Math.floor(warheads.standard ?? 0)),
+    emp: Math.max(0, Math.floor(warheads.emp ?? 0)),
+    cluster: Math.max(0, Math.floor(warheads.cluster ?? 0)),
+    nuclear: Math.max(0, Math.floor(warheads.nuclear ?? 0)),
+  };
+
+  const totalCount = manifest.standard + manifest.emp + manifest.cluster + manifest.nuclear;
+  if (totalCount === 0) {
+    return { ok: false, message: 'Select at least 1 warhead to launch.' };
+  }
+
+  for (const w of order) {
+    if (from.missiles[w] < manifest[w]) {
+      return { ok: false, message: `Not enough ${WARHEADS[w].name} in stockpile.` };
+    }
+  }
+
+  const dx = target.x - from.x;
+  const dy = target.y - from.y;
+  const dist = Math.max(1, Math.hypot(dx, dy));
+  const nx = dx / dist;
+  const ny = dy / dist;
+  const perpX = -ny;
+  const perpY = nx;
+
+  // Match wave cruise speed to the fastest EMP/lead warhead or slowest warhead so the salvo arrives together!
+  let waveIdx = 0;
+  let hasNuke = false;
+  for (const w of order) {
+    const qty = manifest[w];
+    if (qty <= 0) continue;
+    const def = WARHEADS[w];
+    if (w === 'nuclear') hasNuke = true;
+    for (let k = 0; k < qty; k++) {
+      from.missiles[w] -= 1;
+      const spread = (waveIdx - (totalCount - 1) / 2) * 8;
+      const backStep = Math.floor(waveIdx / 3) * 6;
+      state.missiles.push({
+        id: allocId(state, 'msl'),
+        owner: factionId,
+        warhead: w,
+        fromAsteroidId,
+        targetAsteroidId,
+        x: from.x + nx * (from.radius + 4 - backStep) + perpX * spread,
+        y: from.y + ny * (from.radius + 4 - backStep) + perpY * spread,
+        vx: nx * def.speed,
+        vy: ny * def.speed,
+        speed: def.speed,
+        hp: def.hp,
+      });
+      waveIdx++;
+    }
+  }
+
+  if (factionId === 'player') {
+    state.stats.missilesLaunched += totalCount;
+    if (target.owner && target.owner !== 'player') {
+      const targetFaction = state.factions[target.owner];
+      targetFaction.relationToPlayer = Math.max(-100, targetFaction.relationToPlayer - (hasNuke ? 45 : 22));
+      targetFaction.treatyWithPlayer = 'war';
+      if (hasNuke) {
+        for (const f of Object.values(state.factions)) {
+          if (f.id !== 'player' && f.id !== target.owner && f.alive) {
+            f.relationToPlayer = Math.max(-100, f.relationToPlayer - 10);
+          }
+        }
+      }
+    }
+  } else if (target.owner === 'player') {
+    pushAlert(
+      state,
+      'danger',
+      'INCOMING MISSILE SALVO DETECTED!',
+      `${state.factions[factionId].name} launched a wave of ${totalCount} missiles toward ${target.name}!`,
+      { asteroidId: target.id, factionId, autoPauseKind: 'danger' }
+    );
+  }
+
+  return {
+    ok: true,
+    message: `Launched ${totalCount}-missile wave at ${target.name}!`,
+    sound: 'missile',
+  };
+}
+
 export function dispatchFleet(
   state: GameState,
   fromAsteroidId: string,
@@ -631,6 +744,35 @@ export function dispatchFleet(
     }
   }
 
+  // Spawn visual orbit-departure ships above the Colony Surface so players see them break orbit and fly off!
+  if (!Array.isArray(state.departingShips)) {
+    state.departingShips = [];
+  }
+  const heading = Math.atan2(target.y - from.y, target.x - from.x);
+  const center = (from.gridSize - 1) / 2;
+  const orbitR = from.gridSize * 0.56;
+  let depIdx = 0;
+  for (const cls of ['frigate', 'interceptor', 'colony_ship', 'scout'] as ShipClass[]) {
+    for (let k = 0; k < manifest[cls]; k++) {
+      const slotTheta = ((depIdx * 2.39996) + 0.5) % (Math.PI * 2);
+      state.departingShips.push({
+        id: allocId(state, 'dep'),
+        asteroidId: from.id,
+        owner: factionId,
+        shipClass: cls,
+        x: center + Math.cos(slotTheta) * orbitR,
+        y: center + Math.sin(slotTheta) * orbitR,
+        z: 92,
+        vx: Math.cos(heading) * 4.2,
+        vy: Math.sin(heading) * 4.2,
+        vz: 28,
+        age: 0,
+        duration: 2.2,
+      });
+      depIdx++;
+    }
+  }
+
   state.fleets.push({
     id: allocId(state, 'flt'),
     owner: factionId,
@@ -662,6 +804,57 @@ export function dispatchFleet(
   return {
     ok: true,
     message: `Dispatched ${mission.toUpperCase()} wing (${totalShips} ships) to ${target.name}.`,
+    sound: 'scan',
+  };
+}
+
+export function redirectFleet(
+  state: GameState,
+  fleetId: string,
+  newTargetAsteroidId: string,
+  factionId: FactionId = 'player'
+): CommandResult {
+  const fleet = state.fleets.find((f) => f.id === fleetId && f.owner === factionId);
+  if (!fleet) {
+    return { ok: false, message: 'Fleet is no longer in transit.' };
+  }
+  const target = state.asteroids.find((a) => a.id === newTargetAsteroidId);
+  if (!target) {
+    return { ok: false, message: 'Invalid destination asteroid.' };
+  }
+  if (fleet.targetAsteroidId === target.id) {
+    return { ok: false, message: `Fleet is already heading to ${target.name}.` };
+  }
+
+  const hasCombat = fleet.ships.interceptor + fleet.ships.frigate > 0;
+  const hasColony = fleet.ships.colony_ship > 0;
+  const hasScout = fleet.ships.scout > 0;
+
+  let nextMission: FleetInFlight['mission'];
+  if (target.owner === factionId) {
+    nextMission = 'reinforce';
+  } else if (target.owner === null) {
+    if (hasColony) nextMission = 'colonize';
+    else if (hasScout) nextMission = 'scout';
+    else return { ok: false, message: 'Need a Scout Probe or Colony Transport to target an unclaimed asteroid.' };
+  } else {
+    if (hasCombat) nextMission = 'attack';
+    else if (hasScout) nextMission = 'scout';
+    else return { ok: false, message: 'Need Interceptors, Frigates, or a Scout to target a rival colony.' };
+  }
+
+  fleet.targetAsteroidId = target.id;
+  fleet.mission = nextMission;
+
+  if (factionId === 'player' && nextMission === 'attack' && target.owner && target.owner !== 'player') {
+    const tf = state.factions[target.owner];
+    tf.relationToPlayer = Math.max(-100, tf.relationToPlayer - 25);
+    tf.treatyWithPlayer = 'war';
+  }
+
+  return {
+    ok: true,
+    message: `Fleet redirected to ${target.name} (${nextMission.toUpperCase()}).`,
     sound: 'scan',
   };
 }

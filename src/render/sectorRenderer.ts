@@ -1,5 +1,5 @@
 import { ROCK_TYPES, WARHEADS } from '../data/catalog';
-import type { Asteroid, GameState } from '../types/game';
+import type { Asteroid, FleetInFlight, GameState } from '../types/game';
 
 export interface Camera2D {
   x: number; // world center x
@@ -8,8 +8,9 @@ export interface Camera2D {
 }
 
 export interface TargetModeOverlay {
-  kind: 'missile' | 'fleet' | 'thruster' | 'espionage';
+  kind: 'missile' | 'fleet' | 'thruster' | 'espionage' | 'redirect';
   fromAsteroidId?: string;
+  fleetId?: string;
   label: string;
 }
 
@@ -64,6 +65,31 @@ export function worldToScreen(
     x: (wx - camera.x) * camera.zoom + width / 2,
     y: (wy - camera.y) * camera.zoom + height / 2,
   };
+}
+
+export function pickFleetAtScreen(
+  state: GameState,
+  sx: number,
+  sy: number,
+  width: number,
+  height: number,
+  camera: Camera2D,
+  touchPaddingPx = 24
+): FleetInFlight | null {
+  const world = screenToWorld(sx, sy, width, height, camera);
+  const hitR = touchPaddingPx / Math.max(0.25, camera.zoom);
+  let best: FleetInFlight | null = null;
+  let bestDist = Infinity;
+
+  for (const flt of state.fleets) {
+    if (flt.owner !== 'player') continue;
+    const d = Math.hypot(flt.x - world.x, flt.y - world.y);
+    if (d <= hitR && d < bestDist) {
+      best = flt;
+      bestDist = d;
+    }
+  }
+  return best;
 }
 
 export function pickAsteroidAtScreen(
@@ -150,7 +176,8 @@ export function renderSectorMap(
   selectedAsteroidId: string | null,
   targetMode: TargetModeOverlay | null,
   nowSec: number,
-  highlightAsteroidId: string | null = null
+  highlightAsteroidId: string | null = null,
+  selectedFleetId: string | null = null
 ): void {
   // Deep space background
   ctx.fillStyle = '#070b10';
@@ -312,12 +339,47 @@ export function renderSectorMap(
       }
     }
 
+    // Stationed ships sitting visibly in stationary orbit around owned / reconnoitered asteroids
+    if (ast.owner && (ast.owner === 'player' || ast.intelTimer > 0)) {
+      const totalStationed =
+        ast.stationedShips.scout +
+        ast.stationedShips.colony_ship +
+        ast.stationedShips.interceptor +
+        ast.stationedShips.frigate;
+      if (totalStationed > 0) {
+        const pips = Math.min(6, totalStationed);
+        const fColor = state.factions[ast.owner].color;
+        const orbitR = ast.radius + 9;
+        for (let p = 0; p < pips; p++) {
+          const theta = (p / pips) * Math.PI * 2 - Math.PI / 2;
+          const sx = ast.x + Math.cos(theta) * orbitR;
+          const sy = ast.y + Math.sin(theta) * orbitR;
+          ctx.save();
+          ctx.translate(sx, sy);
+          ctx.rotate(theta + Math.PI / 2);
+          ctx.fillStyle = fColor;
+          ctx.strokeStyle = '#070b10';
+          ctx.lineWidth = 0.8;
+          ctx.beginPath();
+          ctx.moveTo(4.2, 0);
+          ctx.lineTo(-2.8, -2.6);
+          ctx.lineTo(-1.4, 0);
+          ctx.lineTo(-2.8, 2.6);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+    }
+
     // Target mode pulsing ring on valid targets
     if (targetMode && ast.id !== targetMode.fromAsteroidId) {
       const valid =
         (targetMode.kind === 'espionage' && ast.owner !== null && ast.owner !== 'player') ||
         targetMode.kind === 'missile' ||
-        targetMode.kind === 'fleet';
+        targetMode.kind === 'fleet' ||
+        targetMode.kind === 'redirect';
       if (valid) {
         const pulse = 0.5 + 0.5 * Math.sin(nowSec * 7);
         ctx.beginPath();
@@ -327,15 +389,18 @@ export function renderSectorMap(
             ? 'rgba(239, 83, 80, 0.8)'
             : targetMode.kind === 'espionage'
               ? 'rgba(176, 133, 245, 0.85)'
-              : 'rgba(240, 168, 48, 0.8)';
+              : targetMode.kind === 'redirect'
+                ? 'rgba(56, 214, 214, 0.85)'
+                : 'rgba(240, 168, 48, 0.8)';
         ctx.lineWidth = 1.8;
         ctx.stroke();
       }
     }
 
-    // Active orbital battle indicator
+    // Active orbital battle or descending surface missiles indicator
     const battleHere = (state.battles ?? []).find((b) => b.asteroidId === ast.id);
-    if (battleHere) {
+    const fallingMissilesHere = (state.surfaceMissiles ?? []).filter((m) => m.asteroidId === ast.id);
+    if (battleHere || fallingMissilesHere.length > 0) {
       const pulse = 0.5 + 0.5 * Math.sin(nowSec * 9);
       ctx.save();
       ctx.beginPath();
@@ -345,7 +410,9 @@ export function renderSectorMap(
       ctx.stroke();
       ctx.font = '700 10px "Share Tech Mono", monospace';
       ctx.textAlign = 'center';
-      const tag = '⚔ BATTLE';
+      const tag = battleHere
+        ? '⚔ BATTLE'
+        : `▼ MISSILE×${fallingMissilesHere.length}`;
       const tw = ctx.measureText(tag).width + 8;
       const ty = ast.y - ast.radius - 12 - pulse * 2;
       ctx.fillStyle = 'rgba(64, 14, 14, 0.92)';
@@ -373,7 +440,7 @@ export function renderSectorMap(
       ctx.textAlign = 'center';
       const tag = '▼ DRILL TARGET';
       const tw = ctx.measureText(tag).width + 8;
-      const ty = ast.y - ast.radius - (battleHere ? 28 : 16) - pulse * 3;
+      const ty = ast.y - ast.radius - (battleHere || fallingMissilesHere.length > 0 ? 28 : 16) - pulse * 3;
       ctx.fillStyle = 'rgba(34, 22, 6, 0.9)';
       ctx.fillRect(ast.x - tw / 2, ty - 10, tw, 13);
       ctx.fillStyle = '#fde047';
@@ -454,31 +521,43 @@ export function renderSectorMap(
     const f = state.factions[flt.owner];
     const target = state.asteroids.find((a) => a.id === flt.targetAsteroidId);
     const ang = target ? Math.atan2(target.y - flt.y, target.x - flt.x) : 0;
+    const isSelFleet = selectedFleetId !== null && flt.id === selectedFleetId;
 
     if (target) {
       ctx.beginPath();
       ctx.moveTo(flt.x, flt.y);
       ctx.lineTo(target.x, target.y);
-      ctx.strokeStyle = f.color;
-      ctx.globalAlpha = 0.28;
-      ctx.lineWidth = 1.4;
+      ctx.strokeStyle = isSelFleet ? '#f0a830' : f.color;
+      ctx.globalAlpha = isSelFleet ? 0.85 : 0.28;
+      ctx.lineWidth = isSelFleet ? 2.2 : 1.4;
       ctx.setLineDash([5, 5]);
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.globalAlpha = 1;
     }
 
+    if (isSelFleet) {
+      const r = 15 + Math.sin(nowSec * 6) * 2;
+      ctx.save();
+      ctx.strokeStyle = '#f0a830';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(flt.x, flt.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     ctx.save();
     ctx.translate(flt.x, flt.y);
     ctx.rotate(ang);
     ctx.fillStyle = f.color;
-    ctx.strokeStyle = '#070b10';
-    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = isSelFleet ? '#fde047' : '#070b10';
+    ctx.lineWidth = isSelFleet ? 1.8 : 1.2;
     ctx.beginPath();
-    ctx.moveTo(10, 0);
-    ctx.lineTo(-7, -6.5);
+    ctx.moveTo(11, 0);
+    ctx.lineTo(-7.5, -7);
     ctx.lineTo(-3.5, 0);
-    ctx.lineTo(-7, 6.5);
+    ctx.lineTo(-7.5, 7);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
@@ -488,8 +567,8 @@ export function renderSectorMap(
       flt.ships.scout + flt.ships.colony_ship + flt.ships.interceptor + flt.ships.frigate;
     ctx.font = '700 10px "Share Tech Mono", monospace';
     ctx.textAlign = 'center';
-    ctx.fillStyle = f.color;
-    ctx.fillText(`${flt.mission.slice(0, 3).toUpperCase()}×${count}`, flt.x, flt.y - 11);
+    ctx.fillStyle = isSelFleet ? '#fde047' : f.color;
+    ctx.fillText(`${flt.mission.slice(0, 3).toUpperCase()}×${count}`, flt.x, flt.y - 12);
   }
 
   // Visual effects in sector scope

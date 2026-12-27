@@ -38,6 +38,7 @@ import type {
   GameState,
   MissileInFlight,
   ShipClass,
+  SurfaceMissileEntity,
   WarheadType,
 } from '../types/game';
 
@@ -56,6 +57,15 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
 
   if (!Array.isArray(state.battles)) {
     state.battles = [];
+  }
+  if (!Array.isArray(state.surfaceMissiles)) {
+    state.surfaceMissiles = [];
+  }
+  if (!Array.isArray(state.surfaceBeams)) {
+    state.surfaceBeams = [];
+  }
+  if (!Array.isArray(state.departingShips)) {
+    state.departingShips = [];
   }
 
   // Visual effects always tick gently even if paused (capped)
@@ -97,8 +107,9 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
     // 3. TetraCorp supply convoy & market
     updateMarket(state, dt, result.sounds);
 
-    // 4. Missiles in flight & point-defense interception
+    // 4. Missiles in space & descending surface missiles (intercepted live over Colony Surface!)
     updateMissiles(state, dt, result.sounds);
+    updateSurfaceMissiles(state, dt, result.sounds);
 
     // 5. Fleets in flight & arrivals / colonization / launching battles
     updateFleets(state, dt, result.sounds);
@@ -332,6 +343,10 @@ function updateColonies(
           ? 1
           : Math.max(0.25, ast.powerProduced / ast.powerConsumed);
 
+    if (ast.shieldHitFlash && ast.shieldHitFlash > 0) {
+      ast.shieldHitFlash = Math.max(0, ast.shieldHitFlash - dt * 2.4);
+    }
+
     // Shield recharge (paused while under active orbital bombardment!)
     const underOrbitalAttack = (state.battles ?? []).some((b) => b.asteroidId === ast.id);
     if (ast.shieldMax > 0 && ast.empStormTimer <= 0 && powerRatio >= 0.8 && !underOrbitalAttack) {
@@ -541,7 +556,7 @@ function updateMissiles(state: GameState, dt: number, sounds: SoundCue[]): void 
     const dy = target.y - m.y;
     const dist = Math.hypot(dx, dy);
 
-    // Homing update toward drifting target asteroid
+    // Homing update toward drifting target asteroid (no interception in deep space — classic surface defense!)
     if (dist > 1) {
       m.vx = (dx / dist) * m.speed;
       m.vy = (dy / dist) * m.speed;
@@ -549,66 +564,204 @@ function updateMissiles(state: GameState, dt: number, sounds: SoundCue[]): void 
       m.y += m.vy * dt;
     }
 
-    // Point-Defense Laser intercept window (within 78 units of target)
-    if (target.owner && target.owner !== m.owner && dist < target.radius + 78 && target.empStormTimer <= 0) {
-      const tacticianBonus = target.owner === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
-      const lasers = target.buildings.filter(
-        (b) =>
-          b.type === 'defense_laser' &&
-          b.buildProgress >= 1 &&
-          b.enabled &&
-          b.cooldown <= 0 &&
-          b.empDisabledTimer <= 0
-      );
-      for (const laser of lasers) {
-        if (m.hp <= 0) break;
-        laser.cooldown = 4.5 / tacticianBonus;
-        m.hp -= 1;
-        addEffect(state, {
-          kind: 'laser',
-          scope: 'sector',
-          x: target.x,
-          y: target.y,
-          tx: m.x,
-          ty: m.y,
-          color: '#ff5252',
-          radius: 2,
-          duration: 0.25,
-        });
-        sounds.push('laser');
-        if (m.hp <= 0) {
-          addEffect(state, {
-            kind: 'explosion',
-            scope: 'sector',
-            x: m.x,
-            y: m.y,
-            color: '#f0a830',
-            radius: 14,
-            duration: 0.45,
-          });
-          if (target.owner === 'player') {
-            state.stats.missilesIntercepted += 1;
-          }
-          break;
-        }
-      }
-      if (m.hp <= 0) {
-        state.missiles.splice(i, 1);
-        continue;
-      }
-    }
-
-    // Impact check
-    if (dist <= target.radius + 4) {
-      resolveMissileImpact(state, m, target, sounds);
+    // Enter terminal atmospheric/surface descent above the Colony Surface!
+    if (dist <= target.radius + 6) {
+      enterSurfaceDescent(state, m, target, sounds);
       state.missiles.splice(i, 1);
     }
   }
 }
 
-function resolveMissileImpact(
+function enterSurfaceDescent(
   state: GameState,
   m: MissileInFlight,
+  target: Asteroid,
+  sounds: SoundCue[]
+): void {
+  // Pick a live surface target tile (prefer non-hub structures first, else Command Hub, else center)
+  const nonHub = target.buildings.filter((b) => b.type !== 'command_hub');
+  const pool = nonHub.length > 0 ? nonHub : target.buildings;
+  const center = (target.gridSize - 1) / 2;
+  const pickBld = pool.length > 0 ? pool[Math.floor(Math.random() * pool.length)] : null;
+  const targetX = pickBld ? pickBld.x : center;
+  const targetY = pickBld ? pickBld.y : center;
+
+  // Approach from high orbital slant angle matching incoming sector vector
+  const ang = Math.atan2(m.vy, m.vx);
+  const offsetR = 2.6 + (state.surfaceMissiles.length % 3) * 0.65;
+  const startX = targetX - Math.cos(ang) * offsetR;
+  const startY = targetY - Math.sin(ang) * offsetR;
+  const startZ = 178 + (state.surfaceMissiles.length % 4) * 14;
+  const descentSpeed =
+    m.warhead === 'nuclear' ? 28 : m.warhead === 'cluster' ? 30 : m.warhead === 'emp' ? 32 : 34;
+
+  const alreadyDescendingHere = state.surfaceMissiles.some((sm) => sm.asteroidId === target.id);
+
+  state.surfaceMissiles.push({
+    id: m.id,
+    owner: m.owner,
+    warhead: m.warhead,
+    asteroidId: target.id,
+    x: startX,
+    y: startY,
+    z: startZ,
+    startX,
+    startY,
+    startZ,
+    targetX,
+    targetY,
+    descentSpeed,
+    hp: m.hp,
+    maxHp: Math.max(1, WARHEADS[m.warhead].hp),
+  });
+
+  if (m.owner === 'player') {
+    target.intelTimer = Math.max(target.intelTimer, 45);
+  }
+
+  if (target.owner === 'player' && !alreadyDescendingHere) {
+    sounds.push('alert');
+    pushAlert(
+      state,
+      'danger',
+      `WARHEADS DESCENDING ON ${target.name.toUpperCase()}!`,
+      `Incoming ${WARHEADS[m.warhead].name} entered surface airspace! Open Colony Surface to watch Point-Defense Lasers engage.`,
+      { asteroidId: target.id }
+    );
+  }
+}
+
+function updateSurfaceMissiles(state: GameState, dt: number, sounds: SoundCue[]): void {
+  // 1. Age & prune surface Point-Defense intercept beams
+  for (let i = state.surfaceBeams.length - 1; i >= 0; i--) {
+    state.surfaceBeams[i].age += dt;
+    if (state.surfaceBeams[i].age >= state.surfaceBeams[i].duration) {
+      state.surfaceBeams.splice(i, 1);
+    }
+  }
+
+  // 2. Advance departing orbital ships flying off-screen when dispatched
+  for (let i = state.departingShips.length - 1; i >= 0; i--) {
+    const dep = state.departingShips[i];
+    dep.age += dt;
+    const accel = 1 + dep.age * 1.4;
+    dep.x += dep.vx * accel * dt;
+    dep.y += dep.vy * accel * dt;
+    dep.z += dep.vz * dt;
+    if (dep.age >= dep.duration) {
+      state.departingShips.splice(i, 1);
+    }
+  }
+
+  if (state.surfaceMissiles.length === 0) return;
+
+  // 3. Descend all incoming surface missiles along their angled approach paths
+  for (let i = state.surfaceMissiles.length - 1; i >= 0; i--) {
+    const sm = state.surfaceMissiles[i];
+    const target = state.asteroids.find((a) => a.id === sm.asteroidId);
+    if (!target) {
+      state.surfaceMissiles.splice(i, 1);
+      continue;
+    }
+
+    sm.z = Math.max(12, sm.z - sm.descentSpeed * dt);
+    const totalDrop = Math.max(1, sm.startZ - 12);
+    const frac = Math.min(1, Math.max(0, (sm.startZ - sm.z) / totalDrop));
+    sm.x = sm.startX + (sm.targetX - sm.startX) * frac;
+    sm.y = sm.startY + (sm.targetY - sm.startY) * frac;
+
+    if (sm.owner === 'player') {
+      target.intelTimer = Math.max(target.intelTimer, 30);
+    }
+  }
+
+  // 4. Operational Surface Point-Defense Lasers fire upward at falling enemy missiles!
+  const asteroidIds = new Set(state.surfaceMissiles.map((m) => m.asteroidId));
+  for (const astId of asteroidIds) {
+    const target = state.asteroids.find((a) => a.id === astId);
+    if (!target || !target.owner || target.empStormTimer > 0) continue;
+
+    const tacticianBonus = target.owner === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
+    const powerRatio =
+      target.powerConsumed <= 0
+        ? 1
+        : target.powerProduced >= target.powerConsumed
+          ? 1
+          : Math.max(0.35, target.powerProduced / target.powerConsumed);
+    const lasers = target.buildings.filter(
+      (b) =>
+        b.type === 'defense_laser' &&
+        b.buildProgress >= 1 &&
+        b.enabled &&
+        b.cooldown <= 0 &&
+        b.empDisabledTimer <= 0
+    );
+
+    for (const laser of lasers) {
+      // Lock onto the lowest-altitude hostile descending missile inside visible airspace
+      const candidates = state.surfaceMissiles
+        .filter((m) => m.asteroidId === astId && m.owner !== target.owner && m.hp > 0 && m.z > 15 && m.z <= 145)
+        .sort((a, b) => a.z - b.z);
+      if (candidates.length === 0) break;
+
+      const victim = candidates[0];
+      laser.cooldown = 2.6 / (tacticianBonus * powerRatio);
+      victim.hp -= 1;
+
+      state.surfaceBeams.push({
+        asteroidId: astId,
+        fromX: laser.x,
+        fromY: laser.y,
+        fromZ: 18,
+        toX: victim.x,
+        toY: victim.y,
+        toZ: victim.z,
+        color: '#ff5252',
+        age: 0,
+        duration: 0.36,
+      });
+      sounds.push('laser');
+
+      if (victim.hp <= 0) {
+        addEffect(state, {
+          kind: 'explosion',
+          scope: 'colony',
+          asteroidId: astId,
+          x: victim.x,
+          y: victim.y,
+          z: victim.z,
+          color: '#f0a830',
+          radius: 1.25,
+          duration: 0.55,
+        });
+        sounds.push('explosion');
+        if (target.owner === 'player') {
+          state.stats.missilesIntercepted += 1;
+        }
+      }
+    }
+  }
+
+  // 5. Remove intercepted missiles and detonate any missiles reaching surface altitude (z <= 14)
+  for (let i = state.surfaceMissiles.length - 1; i >= 0; i--) {
+    const sm = state.surfaceMissiles[i];
+    if (sm.hp <= 0) {
+      state.surfaceMissiles.splice(i, 1);
+      continue;
+    }
+    if (sm.z <= 14) {
+      const target = state.asteroids.find((a) => a.id === sm.asteroidId);
+      if (target) {
+        resolveSurfaceMissileImpact(state, sm, target, sounds);
+      }
+      state.surfaceMissiles.splice(i, 1);
+    }
+  }
+}
+
+function resolveSurfaceMissileImpact(
+  state: GameState,
+  m: SurfaceMissileEntity,
   target: Asteroid,
   sounds: SoundCue[]
 ): void {
@@ -623,6 +776,18 @@ function resolveMissileImpact(
     duration: m.warhead === 'nuclear' ? 1.15 : 0.65,
   });
 
+  addEffect(state, {
+    kind: m.warhead === 'nuclear' ? 'nuke' : m.warhead === 'emp' ? 'emp' : 'explosion',
+    scope: 'colony',
+    asteroidId: target.id,
+    x: m.targetX,
+    y: m.targetY,
+    z: 14,
+    color: def.color,
+    radius: m.warhead === 'nuclear' ? 2.4 : 1.5,
+    duration: m.warhead === 'nuclear' ? 1.0 : 0.7,
+  });
+
   sounds.push(m.warhead === 'nuclear' ? 'nuke' : m.warhead === 'emp' ? 'emp' : 'explosion');
 
   applyColonyDamage(
@@ -632,7 +797,8 @@ function resolveMissileImpact(
     def.empSeconds,
     def.craterCount,
     m.owner,
-    sounds
+    sounds,
+    { x: m.targetX, y: m.targetY }
   );
 }
 
@@ -643,12 +809,16 @@ function applyColonyDamage(
   empSeconds: number,
   craterCount: number,
   attacker: FactionId,
-  sounds: SoundCue[]
+  sounds: SoundCue[],
+  preferredTile?: { x: number; y: number }
 ): void {
   if (!target.owner) return;
 
   if (empSeconds > 0) {
     target.empStormTimer = Math.max(target.empStormTimer, empSeconds);
+    if (target.shieldCurrent > 0) {
+      target.shieldHitFlash = 1.0;
+    }
     target.shieldCurrent = Math.max(0, target.shieldCurrent - rawDamage * 2.5);
   }
 
@@ -656,16 +826,21 @@ function applyColonyDamage(
   if (target.shieldCurrent > 0 && remaining > 0) {
     const absorbed = Math.min(target.shieldCurrent, remaining);
     target.shieldCurrent = Math.max(0, Math.round(target.shieldCurrent - absorbed));
+    target.shieldHitFlash = 1.0;
     remaining -= absorbed;
   }
 
   if (remaining > 0 && target.buildings.length > 0) {
-    // Prefer hitting non-hub buildings first unless only hub remains
+    // Prefer hitting the targeted building if present, then non-hub buildings, else Command Hub
     const hits = craterCount > 0 ? 2 : 1;
     for (let h = 0; h < hits && remaining > 0 && target.buildings.length > 0; h++) {
+      const preferred =
+        h === 0 && preferredTile
+          ? target.buildings.find((b) => b.x === Math.round(preferredTile.x) && b.y === Math.round(preferredTile.y))
+          : undefined;
       const nonHub = target.buildings.filter((b) => b.type !== 'command_hub');
       const pool = nonHub.length > 0 ? nonHub : target.buildings;
-      const victim = pool[Math.floor(Math.random() * pool.length)];
+      const victim = preferred ?? pool[Math.floor(Math.random() * pool.length)];
       const dmgShare = h === 0 ? remaining * (hits > 1 ? 0.65 : 1) : remaining;
       victim.hp -= Math.round(dmgShare);
       remaining = Math.max(0, remaining - dmgShare);
@@ -925,7 +1100,7 @@ function spawnBattleShips(
   for (const cls of ['frigate', 'interceptor', 'scout', 'colony_ship'] as ShipClass[]) {
     const count = ships[cls] ?? 0;
     for (let i = 0; i < count; i++) {
-      const theta = ((spawnedIdx * 2.39996) + (isAttacker ? 0.3 : 2.1)) % (Math.PI * 2);
+      const theta = ((spawnedIdx * 2.39996) + (isAttacker ? 0.3 : 0.5)) % (Math.PI * 2);
       const x = center + Math.cos(theta) * ringR;
       const y = center + Math.sin(theta) * ringR;
       const def = SHIPS[cls];
@@ -935,6 +1110,8 @@ function spawnBattleShips(
         shipClass: cls,
         x,
         y,
+        z: isAttacker ? 114 : 92,
+        targetZ: 54,
         vx: -Math.sin(theta) * 0.8,
         vy: Math.cos(theta) * 0.8,
         angle: theta + Math.PI / 2,
@@ -1136,6 +1313,11 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       ship.x += ship.vx * dt;
       ship.y += ship.vy * dt;
 
+      // Smoothly descend from high orbital station-keeping (z=92/114) down to combat altitude (z=54)
+      const curZ = ship.z ?? 54;
+      const goalZ = ship.targetZ ?? 54;
+      ship.z = curZ + (goalZ - curZ) * Math.min(1, dt * 1.65);
+
       // Keep ships neatly within visible orbit around the asteroid grid
       const boundMin = -1.2;
       const boundMax = target.gridSize + 0.2;
@@ -1178,10 +1360,10 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
           battle.beams.push({
             fromX: ship.x,
             fromY: ship.y,
-            fromZ: 54,
+            fromZ: ship.z ?? 54,
             toX: victim.x,
             toY: victim.y,
-            toZ: 54,
+            toZ: victim.z ?? 54,
             color: beamColor,
             age: 0,
             duration: 0.34,
@@ -1197,6 +1379,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
               asteroidId: target.id,
               x: victim.x,
               y: victim.y,
+              z: victim.z ?? 54,
               color: '#ff8a3d',
               radius: victim.shipClass === 'frigate' ? 1.8 : 1.15,
               duration: 0.65,
@@ -1217,7 +1400,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
           battle.beams.push({
             fromX: ship.x,
             fromY: ship.y,
-            fromZ: 54,
+            fromZ: ship.z ?? 54,
             toX: targetBld.x,
             toY: targetBld.y,
             toZ: 14,
@@ -1254,6 +1437,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
                   asteroidId: target.id,
                   x: targetBld.x,
                   y: targetBld.y,
+                  z: 14,
                   color: '#ff6b3d',
                   radius: 1.4,
                   duration: 0.7,
@@ -1303,7 +1487,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
           fromZ: 18,
           toX: victim.x,
           toY: victim.y,
-          toZ: 54,
+          toZ: victim.z ?? 54,
           color: '#ff5252',
           age: 0,
           duration: 0.34,
@@ -1319,6 +1503,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
             asteroidId: target.id,
             x: victim.x,
             y: victim.y,
+            z: victim.z ?? 54,
             color: '#f0a830',
             radius: victim.shipClass === 'frigate' ? 1.8 : 1.15,
             duration: 0.65,
