@@ -170,11 +170,27 @@ export function spendResources(
   }
 }
 
+export function getColonyRepairRatePerSec(state: GameState, ast: Asteroid): number {
+  if (!ast.owner || ast.empStormTimer > 0) return 0;
+  const bays = ast.buildings.filter(
+    (b) => b.type === 'repair_bay' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
+  ).length;
+  if (bays === 0) return 0;
+  const powerRatio =
+    ast.powerConsumed <= 0
+      ? 1
+      : ast.powerProduced >= ast.powerConsumed
+        ? 1
+        : Math.max(0.25, ast.powerProduced / ast.powerConsumed);
+  const engBonus = ast.owner === 'player' && hasAdvisor(state, 'engineer') ? 1.35 : 1.0;
+  return bays * 2.4 * powerRatio * engBonus;
+}
+
 export function getPlayerNetIncomePerDay(state: GameState): number {
   let income = 0;
   for (const ast of getFactionColonies(state, 'player')) {
     const moraleFactor = 0.5 + ast.morale / 120;
-    income += ast.population * 0.85 * moraleFactor;
+    income += ast.population * 0.22 * moraleFactor;
     for (const b of ast.buildings) {
       if (b.buildProgress >= 1) {
         income -= BUILDINGS[b.type].upkeepCredits;
@@ -184,14 +200,79 @@ export function getPlayerNetIncomePerDay(state: GameState): number {
   for (const adv of state.market.hiredAdvisors) {
     income -= ADVISORS[adv].upkeepPerDay;
   }
-  // Trade pact passive dividend
+  // Trade pact passive dividend (scaled for 2s/day classic calendar)
   for (const f of Object.values(state.factions)) {
     if (f.id !== 'player' && f.alive) {
-      if (f.treatyWithPlayer === 'trade') income += 22;
-      if (f.treatyWithPlayer === 'alliance') income += 35;
+      if (f.treatyWithPlayer === 'trade') income += 6;
+      if (f.treatyWithPlayer === 'alliance') income += 10;
     }
   }
   return Math.round(income);
+}
+
+export function retreatFromBattle(state: GameState, asteroidId: string): CommandResult {
+  const idx = state.battles.findIndex(
+    (b) => b.asteroidId === asteroidId && b.attackerFaction === 'player'
+  );
+  if (idx === -1) {
+    return { ok: false, message: 'No player attacking fleet in battle over this colony.' };
+  }
+  const battle = state.battles[idx];
+  const ast = state.asteroids.find((a) => a.id === asteroidId);
+  const playerHome = getFactionColonies(state, 'player').sort(
+    (a, b) =>
+      Math.hypot(a.x - (ast?.x ?? 0), a.y - (ast?.y ?? 0)) -
+      Math.hypot(b.x - (ast?.x ?? 0), b.y - (ast?.y ?? 0))
+  )[0];
+
+  const retreatingShips: Record<ShipClass, number> = {
+    scout: 0,
+    colony_ship: 0,
+    interceptor: 0,
+    frigate: 0,
+  };
+  let retreatCount = 0;
+  let totalHp = 0;
+  let minSpeed = 999;
+
+  for (const s of battle.ships) {
+    if (s.hp <= 0) continue;
+    if (s.owner === 'player') {
+      retreatingShips[s.shipClass] += 1;
+      retreatCount += 1;
+      totalHp += s.hp;
+      minSpeed = Math.min(minSpeed, SHIPS[s.shipClass].speed);
+    } else if (ast && s.owner === ast.owner) {
+      ast.stationedShips[s.shipClass] += 1;
+    }
+  }
+
+  state.battles.splice(idx, 1);
+
+  if (retreatCount > 0 && playerHome && ast) {
+    state.fleets.push({
+      id: allocId(state, 'flt'),
+      owner: 'player',
+      fromAsteroidId: ast.id,
+      targetAsteroidId: playerHome.id,
+      mission: 'reinforce',
+      ships: retreatingShips,
+      x: ast.x,
+      y: ast.y,
+      speed: minSpeed < 999 ? minSpeed : 20,
+      hp: Math.max(1, Math.round(totalHp)),
+      maxHp: Math.max(1, Math.round(totalHp)),
+    });
+  }
+
+  return {
+    ok: true,
+    message:
+      retreatCount > 0 && playerHome
+        ? `Retreated ${retreatCount} surviving ship(s) back toward ${playerHome.name}.`
+        : 'Disengaged from orbital battle.',
+    sound: 'click',
+  };
 }
 
 export function canPlaceBuilding(
@@ -753,6 +834,14 @@ export function getFactionMilitaryPower(state: GameState, factionId: FactionId):
     if (flt.owner !== factionId) continue;
     power += flt.ships.interceptor * 28 + flt.ships.frigate * 75;
   }
+  for (const btl of state.battles ?? []) {
+    for (const s of btl.ships) {
+      if (s.owner !== factionId || s.hp <= 0) continue;
+      if (s.shipClass === 'scout') power += 5;
+      else if (s.shipClass === 'interceptor') power += 28;
+      else if (s.shipClass === 'frigate') power += 75;
+    }
+  }
   return Math.round(power);
 }
 
@@ -875,7 +964,7 @@ export function evaluateDiplomaticProposal(
   if (action === 'trade') {
     base.title = `Propose Trade Pact to ${f.name}`;
     base.summary = `Open shared shipping lanes and tariff exemptions between TetraCorp and ${f.name}.`;
-    base.benefitsText = '+22 Cr/day trade dividend, +6% ore sale prices, and +8 relations upon ratification.';
+    base.benefitsText = '+6 Cr/day trade dividend, +6% ore sale prices, and +8 relations upon ratification.';
     base.risksText = 'Rejection incurs a brief diplomatic cooldown and -4 relations.';
     base.deliberationSeconds = 24;
 
@@ -931,7 +1020,7 @@ export function evaluateDiplomaticProposal(
   } else if (action === 'alliance') {
     base.title = `Propose Full Sector Alliance to ${f.name}`;
     base.summary = `Bind TetraCorp and ${f.name} into a permanent strategic alliance toward Sector Hegemony.`;
-    base.benefitsText = '+35 Cr/day joint commerce, +6% ore prices, ends hostile spying, and counts toward Hegemony Victory.';
+    base.benefitsText = '+10 Cr/day joint commerce, +6% ore prices, ends hostile spying, and counts toward Hegemony Victory.';
     base.risksText = 'High trust bar — requires strong relations, prior treaties, and credible fleet strength.';
     base.deliberationSeconds = 36;
 
@@ -1137,7 +1226,7 @@ export function resolvePendingProposal(
       f.treatyWithPlayer = 'trade';
       f.relationToPlayer = Math.min(100, f.relationToPlayer + 8);
       f.proposalCooldownDays = 10;
-      const text = `${f.name} ratified your Trade Pact! Shared commerce yields +22 Cr/day and +6% ore prices.`;
+      const text = `${f.name} ratified your Trade Pact! Shared commerce yields +6 Cr/day and +6% ore prices.`;
       state.diplomaticInbox.unshift({
         id: allocId(state, 'msg'),
         from: f.id,
@@ -1181,7 +1270,7 @@ export function resolvePendingProposal(
       f.treatyWithPlayer = 'alliance';
       f.relationToPlayer = Math.min(100, f.relationToPlayer + 12);
       f.proposalCooldownDays = 15;
-      const text = `${f.name} agreed to a Full Sector Alliance! Joint commerce pays +35 Cr/day and unites our sector charter.`;
+      const text = `${f.name} agreed to a Full Sector Alliance! Joint commerce pays +10 Cr/day and unites our sector charter.`;
       state.diplomaticInbox.unshift({
         id: allocId(state, 'msg'),
         from: f.id,

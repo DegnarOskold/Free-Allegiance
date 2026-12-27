@@ -333,6 +333,31 @@ export function renderSectorMap(
       }
     }
 
+    // Active orbital battle indicator
+    const battleHere = (state.battles ?? []).find((b) => b.asteroidId === ast.id);
+    if (battleHere) {
+      const pulse = 0.5 + 0.5 * Math.sin(nowSec * 9);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(ast.x, ast.y, ast.radius + 14 + pulse * 6, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(239, 83, 80, ${0.65 + pulse * 0.35})`;
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+      ctx.font = '700 10px "Share Tech Mono", monospace';
+      ctx.textAlign = 'center';
+      const tag = '⚔ BATTLE';
+      const tw = ctx.measureText(tag).width + 8;
+      const ty = ast.y - ast.radius - 12 - pulse * 2;
+      ctx.fillStyle = 'rgba(64, 14, 14, 0.92)';
+      ctx.fillRect(ast.x - tw / 2, ty - 10, tw, 13);
+      ctx.strokeStyle = '#ef5350';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(ast.x - tw / 2, ty - 10, tw, 13);
+      ctx.fillStyle = '#fecaca';
+      ctx.fillText(tag, ast.x, ty);
+      ctx.restore();
+    }
+
     // Demo / training drill target beacon
     if (highlightAsteroidId && ast.id === highlightAsteroidId) {
       const pulse = 0.5 + 0.5 * Math.sin(nowSec * 6.5);
@@ -348,7 +373,7 @@ export function renderSectorMap(
       ctx.textAlign = 'center';
       const tag = '▼ DRILL TARGET';
       const tw = ctx.measureText(tag).width + 8;
-      const ty = ast.y - ast.radius - 16 - pulse * 3;
+      const ty = ast.y - ast.radius - (battleHere ? 28 : 16) - pulse * 3;
       ctx.fillStyle = 'rgba(34, 22, 6, 0.9)';
       ctx.fillRect(ast.x - tw / 2, ty - 10, tw, 13);
       ctx.fillStyle = '#fde047';

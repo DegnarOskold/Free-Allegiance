@@ -16,6 +16,7 @@ export type BuildingType =
   | 'fusion_reactor'
   | 'habitat_dome'
   | 'hydro_farm'
+  | 'repair_bay'
   | 'ore_mine'
   | 'ore_refinery'
   | 'defense_laser'
@@ -59,7 +60,7 @@ export type Difficulty = 'cadet' | 'commander' | 'overlord';
 
 export type SectorSize = 'compact' | 'standard' | 'vast';
 
-export type GameSpeed = 0 | 1 | 2 | 4;
+export type GameSpeed = 0 | 1 | 2 | 4 | 8;
 
 export type EspionageOpType = 'recon' | 'sabotage_power' | 'steal_credits' | 'steal_blueprint' | 'incite_unrest';
 
@@ -138,6 +139,8 @@ export interface Asteroid {
   missileQueue: MissileQueueItem[];
   // Thruster target (for Mass-Driver Engine)
   thrusterTarget: { x: number; y: number } | null;
+  // Fractional HP accumulator for Repair Facility ticks
+  repairAccum?: number;
 }
 
 export interface MissileInFlight {
@@ -166,6 +169,45 @@ export interface FleetInFlight {
   speed: number;
   hp: number;
   maxHp: number;
+}
+
+export interface BattleShipEntity {
+  id: string;
+  owner: FactionId;
+  shipClass: ShipClass;
+  x: number; // asteroid grid coordinates (-1.5 .. gridSize + 0.5)
+  y: number;
+  vx: number;
+  vy: number;
+  angle: number;
+  hp: number;
+  maxHp: number;
+  fireCooldown: number;
+  orbitSeed: number;
+}
+
+export interface BattleBeam {
+  fromX: number;
+  fromY: number;
+  fromZ: number;
+  toX: number;
+  toY: number;
+  toZ: number;
+  color: string;
+  age: number;
+  duration: number;
+}
+
+export interface ActiveBattle {
+  id: string;
+  asteroidId: string;
+  attackerFaction: FactionId;
+  defenderFaction: FactionId;
+  ships: BattleShipEntity[];
+  beams: BattleBeam[];
+  startedDay: number;
+  elapsedSeconds: number;
+  shieldHitFlash: number;
 }
 
 export interface VisualEffect {
@@ -296,7 +338,7 @@ export interface GameState {
   sectorHeight: number;
   // Time
   elapsedSeconds: number;
-  stardateDay: number; // increments every 4 game seconds (~1 day)
+  stardateDay: number; // increments every 2 game seconds (~1 day at 1x)
   speed: GameSpeed;
   pausedBeforeAlert: boolean;
   // Core entities
@@ -304,6 +346,7 @@ export interface GameState {
   asteroids: Asteroid[];
   missiles: MissileInFlight[];
   fleets: FleetInFlight[];
+  battles: ActiveBattle[];
   effects: VisualEffect[];
   // Corporate & diplomacy
   market: TetraCorpMarket;

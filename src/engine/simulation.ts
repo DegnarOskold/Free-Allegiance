@@ -15,6 +15,7 @@ import {
   countFactionBuildings,
   dispatchFleet,
   getBuildSpeedMultiplier,
+  getColonyRepairRatePerSec,
   getFactionColonies,
   hasAdvisor,
   launchMissile,
@@ -27,7 +28,9 @@ import {
 } from './commands';
 import { placeInitialBuilding, recomputeColonyStats } from './generator';
 import type {
+  ActiveBattle,
   Asteroid,
+  BattleShipEntity,
   BlueprintId,
   BuildingType,
   FactionId,
@@ -51,6 +54,10 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
     autosaveDue: false,
   };
 
+  if (!Array.isArray(state.battles)) {
+    state.battles = [];
+  }
+
   // Visual effects always tick gently even if paused (capped)
   const fxDt = Math.min(0.1, rawDtSeconds);
   for (let i = state.effects.length - 1; i >= 0; i--) {
@@ -64,42 +71,53 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
     return result;
   }
 
-  const dt = Math.min(0.15, rawDtSeconds) * state.speed;
-  const prevDay = state.stardateDay;
-  state.elapsedSeconds += dt;
-  const newDay = Math.floor(state.elapsedSeconds / SECONDS_PER_DAY) + 1;
-  const daysElapsed = Math.max(0, newDay - prevDay);
-  if (daysElapsed > 0) {
-    state.stardateDay = newDay;
-    result.dayAdvanced = true;
-  }
+  const totalDt = Math.min(0.15, rawDtSeconds) * state.speed;
+  // Sub-step large dt values (e.g. at 8x speed) to keep missiles, lasers, collisions, and battles smooth
+  const steps = Math.max(1, Math.ceil(totalDt / 0.25));
+  const dt = totalDt / steps;
 
-  // 1. Asteroid drift, thrusters & kinetic collisions
-  updateAsteroidsPhysics(state, dt, result.sounds);
+  for (let step = 0; step < steps; step++) {
+    if ((state.speed as number) === 0 || state.outcome.status !== 'playing') break;
 
-  // 2. Colonies (construction, production, shields, economy)
-  updateColonies(state, dt, daysElapsed, result.sounds);
+    const prevDay = state.stardateDay;
+    state.elapsedSeconds += dt;
+    const newDay = Math.floor(state.elapsedSeconds / SECONDS_PER_DAY) + 1;
+    const daysElapsed = Math.max(0, newDay - prevDay);
+    if (daysElapsed > 0) {
+      state.stardateDay = newDay;
+      result.dayAdvanced = true;
+    }
 
-  // 3. TetraCorp supply convoy & market
-  updateMarket(state, dt, result.sounds);
+    // 1. Asteroid drift, thrusters & kinetic collisions
+    updateAsteroidsPhysics(state, dt, result.sounds);
 
-  // 4. Missiles in flight & point-defense interception
-  updateMissiles(state, dt, result.sounds);
+    // 2. Colonies (construction, auto-repairs, production, shields, economy)
+    updateColonies(state, dt, daysElapsed, result.sounds);
 
-  // 5. Fleets in flight & arrivals / combat / colonization
-  updateFleets(state, dt, result.sounds);
+    // 3. TetraCorp supply convoy & market
+    updateMarket(state, dt, result.sounds);
 
-  // 6. Alien AI brains & diplomatic deliberations
-  updatePendingProposals(state, dt, result.sounds);
-  updateAIFactions(state, dt, daysElapsed, result.sounds);
+    // 4. Missiles in flight & point-defense interception
+    updateMissiles(state, dt, result.sounds);
 
-  // 7. Check victory & defeat conditions
-  checkOutcome(state, result.sounds);
+    // 5. Fleets in flight & arrivals / colonization / launching battles
+    updateFleets(state, dt, result.sounds);
 
-  // 8. Autosave trigger every 40 game days (never during isolated training demos)
-  if (!state.isDemoMode && state.stardateDay - state.lastAutosaveDay >= 40) {
-    state.lastAutosaveDay = state.stardateDay;
-    result.autosaveDue = true;
+    // 6. Real-time orbital/surface battles over contested colonies
+    updateBattles(state, dt, result.sounds);
+
+    // 7. Alien AI brains & diplomatic deliberations
+    updatePendingProposals(state, dt, result.sounds);
+    updateAIFactions(state, dt, daysElapsed, result.sounds);
+
+    // 8. Check victory & defeat conditions
+    checkOutcome(state, result.sounds);
+
+    // 9. Autosave trigger every 120 game days (~4 min at 1x, never during isolated training demos)
+    if (!state.isDemoMode && state.stardateDay - state.lastAutosaveDay >= 120) {
+      state.lastAutosaveDay = state.stardateDay;
+      result.autosaveDue = true;
+    }
   }
 
   return result;
@@ -314,8 +332,9 @@ function updateColonies(
           ? 1
           : Math.max(0.25, ast.powerProduced / ast.powerConsumed);
 
-    // Shield recharge
-    if (ast.shieldMax > 0 && ast.empStormTimer <= 0 && powerRatio >= 0.8) {
+    // Shield recharge (paused while under active orbital bombardment!)
+    const underOrbitalAttack = (state.battles ?? []).some((b) => b.asteroidId === ast.id);
+    if (ast.shieldMax > 0 && ast.empStormTimer <= 0 && powerRatio >= 0.8 && !underOrbitalAttack) {
       ast.shieldCurrent = Math.min(ast.shieldMax, ast.shieldCurrent + dt * (2.2 + ast.shieldMax * 0.008));
     }
 
@@ -382,7 +401,25 @@ function updateColonies(
       }
     }
 
-    // Daily economy, population & morale update
+    // Repair Facility automated gradual repairs across all damaged structures
+    const repairRate = getColonyRepairRatePerSec(state, ast);
+    if (repairRate > 0) {
+      const damaged = ast.buildings.filter((b) => b.buildProgress >= 1 && b.hp < b.maxHp);
+      if (damaged.length > 0) {
+        const accum = (ast.repairAccum ?? 0) + repairRate * dt;
+        const wholeHp = Math.floor(accum);
+        ast.repairAccum = accum - wholeHp;
+        if (wholeHp > 0) {
+          for (const b of damaged) {
+            b.hp = Math.min(b.maxHp, b.hp + wholeHp);
+          }
+        }
+      } else {
+        ast.repairAccum = 0;
+      }
+    }
+
+    // Daily economy, population & morale update (scaled cleanly for 2s/day classic calendar)
     if (daysElapsed > 0) {
       const foodOk = ast.foodProduced >= ast.population;
       const powerOk = ast.powerProduced >= ast.powerConsumed;
@@ -394,24 +431,24 @@ function updateColonies(
 
       ast.morale = Math.max(
         10,
-        Math.min(100, ast.morale + Math.sign(targetMorale - ast.morale) * Math.min(Math.abs(targetMorale - ast.morale), 3.5 * daysElapsed))
+        Math.min(100, ast.morale + Math.sign(targetMorale - ast.morale) * Math.min(Math.abs(targetMorale - ast.morale), 1.0 * daysElapsed))
       );
 
       if (foodOk && ast.population < ast.maxPopulation) {
-        const growth = (0.8 + ast.morale / 90) * daysElapsed;
+        const growth = (0.22 + ast.morale / 360) * daysElapsed;
         ast.population = Math.min(ast.maxPopulation, Number((ast.population + growth).toFixed(1)));
       } else if (!foodOk && ast.population > 12) {
-        ast.population = Math.max(12, Number((ast.population - 1.2 * daysElapsed).toFixed(1)));
+        ast.population = Math.max(12, Number((ast.population - 0.35 * daysElapsed).toFixed(1)));
       }
 
       // Tax revenue minus building upkeep
       const moraleFactor = 0.5 + ast.morale / 120;
-      const tax = ast.population * 0.85 * moraleFactor;
+      const tax = ast.population * 0.22 * moraleFactor;
       let upkeep = 0;
       for (const b of ast.buildings) {
         if (b.buildProgress >= 1) upkeep += BUILDINGS[b.type].upkeepCredits;
       }
-      faction.credits = Math.max(0, Math.round(faction.credits + (tax - upkeep) * daysElapsed));
+      faction.credits = Math.max(0, Number((faction.credits + (tax - upkeep) * daysElapsed).toFixed(2)));
     }
   }
 
@@ -424,8 +461,8 @@ function updateColonies(
     for (const fid of AI_FACTION_IDS) {
       const f = state.factions[fid];
       if (!f.alive) continue;
-      if (f.treatyWithPlayer === 'trade') netBonus += 22;
-      if (f.treatyWithPlayer === 'alliance') netBonus += 35;
+      if (f.treatyWithPlayer === 'trade') netBonus += 6;
+      if (f.treatyWithPlayer === 'alliance') netBonus += 10;
       if (f.treatyCooldownDays > 0) {
         f.treatyCooldownDays = Math.max(0, f.treatyCooldownDays - daysElapsed);
       }
@@ -438,7 +475,7 @@ function updateColonies(
     }
     state.factions.player.credits = Math.max(
       0,
-      Math.round(state.factions.player.credits + netBonus * daysElapsed)
+      Number((state.factions.player.credits + netBonus * daysElapsed).toFixed(2))
     );
   }
 }
@@ -762,8 +799,31 @@ function resolveFleetArrival(
     return;
   }
 
-  // 2. Reinforce friendly colony
+  // 2. Reinforce friendly colony (joins active orbital battle live if colony is under attack!)
   if (fleet.mission === 'reinforce' && target.owner === fleet.owner) {
+    const ongoing = state.battles.find((b) => b.asteroidId === target.id && b.defenderFaction === fleet.owner);
+    if (ongoing) {
+      const combatShips: Record<ShipClass, number> = {
+        scout: fleet.ships.scout,
+        colony_ship: 0,
+        interceptor: fleet.ships.interceptor,
+        frigate: fleet.ships.frigate,
+      };
+      target.stationedShips.colony_ship += fleet.ships.colony_ship;
+      spawnBattleShips(state, ongoing, target, fleet.owner, combatShips, false);
+      if (fleet.owner === 'player') {
+        sounds.push('complete');
+        pushAlert(
+          state,
+          'success',
+          `Reinforcements Joined Battle: ${target.name}`,
+          'Friendly strike wing entered orbit above the colony surface!',
+          { asteroidId: target.id }
+        );
+      }
+      return;
+    }
+
     for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
       target.stationedShips[cls] += fleet.ships[cls];
     }
@@ -829,9 +889,8 @@ function resolveFleetArrival(
     }
   }
 
-  // 4. Attack / Raid enemy asteroid
+  // 4. Attack / Raid enemy asteroid -> Start or join real-time orbital battle over Colony Surface!
   if (target.owner === null) {
-    // Nothing to fight; return ships
     const home = getFactionColonies(state, fleet.owner)[0];
     if (home) {
       for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
@@ -848,106 +907,503 @@ function resolveFleetArrival(
     return;
   }
 
-  const defenderId = target.owner;
-  const attackerBonus = fleet.owner === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
-  const defenderBonus = defenderId === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
+  startOrJoinBattle(state, target, fleet, sounds);
+}
 
-  let attackPower = 0;
-  for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-    attackPower += fleet.ships[cls] * SHIPS[cls].attack;
+function spawnBattleShips(
+  state: GameState,
+  battle: ActiveBattle,
+  target: Asteroid,
+  owner: FactionId,
+  ships: Record<ShipClass, number>,
+  isAttacker: boolean
+): void {
+  const center = (target.gridSize - 1) / 2;
+  const ringR = isAttacker ? target.gridSize * 0.56 : target.gridSize * 0.24;
+  let spawnedIdx = battle.ships.length;
+
+  for (const cls of ['frigate', 'interceptor', 'scout', 'colony_ship'] as ShipClass[]) {
+    const count = ships[cls] ?? 0;
+    for (let i = 0; i < count; i++) {
+      const theta = ((spawnedIdx * 2.39996) + (isAttacker ? 0.3 : 2.1)) % (Math.PI * 2);
+      const x = center + Math.cos(theta) * ringR;
+      const y = center + Math.sin(theta) * ringR;
+      const def = SHIPS[cls];
+      battle.ships.push({
+        id: allocId(state, 'bsh'),
+        owner,
+        shipClass: cls,
+        x,
+        y,
+        vx: -Math.sin(theta) * 0.8,
+        vy: Math.cos(theta) * 0.8,
+        angle: theta + Math.PI / 2,
+        hp: def.hp,
+        maxHp: def.hp,
+        fireCooldown: 0.5 + ((spawnedIdx * 37) % 10) * 0.14,
+        orbitSeed: (spawnedIdx % 2 === 0 ? 1 : -1) * (0.7 + ((spawnedIdx * 19) % 7) * 0.12),
+      });
+      spawnedIdx++;
+    }
   }
-  attackPower *= attackerBonus;
+}
 
-  let defensePower = 0;
-  for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-    defensePower += target.stationedShips[cls] * SHIPS[cls].attack;
-  }
-  const activeLasers = target.buildings.filter(
-    (b) =>
-      b.type === 'defense_laser' &&
-      b.buildProgress >= 1 &&
-      b.enabled &&
-      b.empDisabledTimer <= 0 &&
-      target.empStormTimer <= 0
-  ).length;
-  defensePower += activeLasers * 38;
-  defensePower += target.shieldCurrent * 0.45;
-  defensePower *= defenderBonus;
+function startOrJoinBattle(
+  state: GameState,
+  target: Asteroid,
+  fleet: FleetInFlight,
+  sounds: SoundCue[]
+): void {
+  const defenderId = target.owner!;
+  let battle = state.battles.find((b) => b.asteroidId === target.id);
 
-  addEffect(state, {
-    kind: 'explosion',
-    scope: 'sector',
-    x: target.x,
-    y: target.y,
-    color: '#ff6b3d',
-    radius: target.radius * 1.9,
-    duration: 0.9,
-  });
-  sounds.push('explosion');
-
-  // Resolve battle outcome
-  if (attackPower > defensePower * 1.15) {
-    // Attacker wins and captures the colony!
-    const survivalRatio = Math.max(0.25, Math.min(0.85, (attackPower - defensePower) / Math.max(1, attackPower)));
-    target.owner = fleet.owner;
-    target.stationedShips = {
-      scout: Math.floor(fleet.ships.scout * survivalRatio),
-      colony_ship: Math.floor(fleet.ships.colony_ship * survivalRatio),
-      interceptor: Math.floor(fleet.ships.interceptor * survivalRatio),
-      frigate: Math.ceil(fleet.ships.frigate * survivalRatio),
-    };
-    target.shieldCurrent = 0;
-    target.morale = 48;
-    target.thrusterTarget = null;
+  if (battle && battle.attackerFaction === fleet.owner) {
+    // Reinforce ongoing assault wave
+    spawnBattleShips(state, battle, target, fleet.owner, fleet.ships, true);
     if (fleet.owner === 'player') {
-      target.scannedByPlayer = true;
-      target.intelTimer = 99999;
-      state.stats.enemyColoniesCaptured += 1;
+      target.intelTimer = Math.max(target.intelTimer, 120);
     }
-    // Damage buildings slightly from boarding combat
-    for (const b of target.buildings) {
-      b.hp = Math.max(Math.round(b.maxHp * 0.35), Math.round(b.hp * 0.7));
-    }
-    recomputeColonyStats(target);
+    return;
+  }
 
+  if (!battle) {
+    battle = {
+      id: allocId(state, 'btl'),
+      asteroidId: target.id,
+      attackerFaction: fleet.owner,
+      defenderFaction: defenderId,
+      ships: [],
+      beams: [],
+      startedDay: state.stardateDay,
+      elapsedSeconds: 0,
+      shieldHitFlash: 0,
+    };
+    state.battles.push(battle);
+
+    // Scramble defending garrison into orbit over the colony surface
+    const garrison: Record<ShipClass, number> = {
+      scout: target.stationedShips.scout,
+      colony_ship: 0,
+      interceptor: target.stationedShips.interceptor,
+      frigate: target.stationedShips.frigate,
+    };
+    target.stationedShips.scout = 0;
+    target.stationedShips.interceptor = 0;
+    target.stationedShips.frigate = 0;
+    spawnBattleShips(state, battle, target, defenderId, garrison, false);
+  }
+
+  spawnBattleShips(state, battle, target, fleet.owner, fleet.ships, true);
+
+  if (fleet.owner === 'player') {
+    target.scannedByPlayer = true;
+    target.intelTimer = Math.max(target.intelTimer, 140);
+  }
+
+  sounds.push('alert');
+  if (fleet.owner === 'player' || defenderId === 'player') {
     pushAlert(
       state,
-      fleet.owner === 'player' ? 'success' : 'danger',
-      `${target.name} Captured!`,
-      `${state.factions[fleet.owner].name} fleet overwhelmed ${state.factions[defenderId].name} defenses and seized ${target.name}!`,
+      defenderId === 'player' ? 'danger' : 'warning',
+      `Orbital Battle Over ${target.name}!`,
+      defenderId === 'player'
+        ? `${state.factions[fleet.owner].name} ships entered orbit above ${target.name}! Open Colony View to watch live or scramble reinforcements.`
+        : `Your strike wing engaged ${state.factions[defenderId].name} defenses over ${target.name}. Open Colony View to watch live!`,
       {
         asteroidId: target.id,
         autoPauseKind: defenderId === 'player' ? 'danger' : undefined,
       }
     );
-    checkFactionEliminated(state, defenderId);
-  } else {
-    // Defender holds, but takes proportional damage & ship losses
-    const lossRatio = Math.min(0.85, attackPower / Math.max(1, defensePower * 1.2));
-    for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-      target.stationedShips[cls] = Math.max(
-        0,
-        Math.floor(target.stationedShips[cls] * (1 - lossRatio * 0.7))
-      );
-    }
-    applyColonyDamage(
-      state,
-      target,
-      Math.round(attackPower * 0.65),
-      0,
-      0,
-      fleet.owner,
-      sounds
-    );
+  }
+}
 
-    if (fleet.owner === 'player' || defenderId === 'player') {
+function returnBattleShipsToFaction(
+  state: GameState,
+  ships: BattleShipEntity[],
+  owner: FactionId,
+  preferredAst?: Asteroid
+): void {
+  const dock =
+    preferredAst && preferredAst.owner === owner
+      ? preferredAst
+      : getFactionColonies(state, owner)[0];
+  if (!dock) return;
+  for (const s of ships) {
+    if (s.owner === owner && s.hp > 0) {
+      dock.stationedShips[s.shipClass] += 1;
+    }
+  }
+}
+
+function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
+  if (!state.battles || state.battles.length === 0) return;
+
+  for (let bi = state.battles.length - 1; bi >= 0; bi--) {
+    const battle = state.battles[bi];
+    const target = state.asteroids.find((a) => a.id === battle.asteroidId);
+    if (!target || target.owner === null) {
+      // Colony destroyed mid-battle (e.g. by nuclear missile): return survivors
+      returnBattleShipsToFaction(state, battle.ships, battle.attackerFaction);
+      returnBattleShipsToFaction(state, battle.ships, battle.defenderFaction);
+      state.battles.splice(bi, 1);
+      continue;
+    }
+
+    battle.elapsedSeconds += dt;
+    battle.shieldHitFlash = Math.max(0, battle.shieldHitFlash - dt * 2.4);
+
+    // Keep player intel open while player ships are fighting over an enemy asteroid
+    if (battle.attackerFaction === 'player') {
+      target.intelTimer = Math.max(target.intelTimer, 40);
+    }
+
+    // Age & prune visual laser/plasma beams
+    for (let i = battle.beams.length - 1; i >= 0; i--) {
+      battle.beams[i].age += dt;
+      if (battle.beams[i].age >= battle.beams[i].duration) {
+        battle.beams.splice(i, 1);
+      }
+    }
+
+    const attackers = battle.ships.filter((s) => s.owner === battle.attackerFaction && s.hp > 0);
+    const defenders = battle.ships.filter((s) => s.owner === battle.defenderFaction && s.hp > 0);
+    const attackerTactician =
+      battle.attackerFaction === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
+    const defenderTactician =
+      battle.defenderFaction === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
+
+    const center = (target.gridSize - 1) / 2;
+    let playedLaserSound = false;
+
+    // 1. Move ships in smooth orbital dogfight arcs over the isometric colony surface
+    for (const ship of battle.ships) {
+      if (ship.hp <= 0) continue;
+      const isAtk = ship.owner === battle.attackerFaction;
+      const foes = isAtk ? defenders : attackers;
+
+      let goalX = center;
+      let goalY = center;
+      let orbitRadius = isAtk ? 2.1 : 1.4;
+
+      if (foes.length > 0) {
+        // Pick nearest enemy ship to dogfight
+        let nearest = foes[0];
+        let bestD = Infinity;
+        for (const f of foes) {
+          const d = Math.hypot(f.x - ship.x, f.y - ship.y);
+          if (d < bestD) {
+            bestD = d;
+            nearest = f;
+          }
+        }
+        goalX = nearest.x;
+        goalY = nearest.y;
+        orbitRadius = 1.35;
+      } else if (isAtk && target.buildings.length > 0) {
+        const laser = target.buildings.find((b) => b.type === 'defense_laser' && b.buildProgress >= 1);
+        const hub = target.buildings.find((b) => b.type === 'command_hub');
+        const bldTarget = laser ?? target.buildings.find((b) => b.type === 'shield_gen') ?? hub ?? target.buildings[0];
+        goalX = bldTarget.x;
+        goalY = bldTarget.y;
+        orbitRadius = 1.6;
+      }
+
+      const dx = goalX - ship.x;
+      const dy = goalY - ship.y;
+      const dist = Math.max(0.05, Math.hypot(dx, dy));
+      const nx = dx / dist;
+      const ny = dy / dist;
+      // Tangent orbital vector so ships swoop around targets rather than stacking
+      const dir = ship.orbitSeed >= 0 ? 1 : -1;
+      const tx = -ny * dir;
+      const ty = nx * dir;
+      const radialPull = dist > orbitRadius ? 0.68 : dist < orbitRadius * 0.6 ? -0.55 : 0.08;
+
+      const shipSpeed =
+        ship.shipClass === 'scout'
+          ? 2.1
+          : ship.shipClass === 'interceptor'
+            ? 1.75
+            : ship.shipClass === 'frigate'
+              ? 1.05
+              : 0.95;
+
+      const desiredVx = (nx * radialPull + tx * 0.85) * shipSpeed;
+      const desiredVy = (ny * radialPull + ty * 0.85) * shipSpeed;
+      const steer = Math.min(1, dt * 2.8);
+      ship.vx += (desiredVx - ship.vx) * steer;
+      ship.vy += (desiredVy - ship.vy) * steer;
+      ship.x += ship.vx * dt;
+      ship.y += ship.vy * dt;
+
+      // Keep ships neatly within visible orbit around the asteroid grid
+      const boundMin = -1.2;
+      const boundMax = target.gridSize + 0.2;
+      ship.x = Math.max(boundMin, Math.min(boundMax, ship.x));
+      ship.y = Math.max(boundMin, Math.min(boundMax, ship.y));
+      ship.angle = Math.atan2(ship.vy, ship.vx);
+
+      // 2. Ship weapons fire
+      ship.fireCooldown = Math.max(0, ship.fireCooldown - dt);
+      if (ship.fireCooldown > 0) continue;
+
+      const baseFireDelay =
+        ship.shipClass === 'frigate' ? 2.7 : ship.shipClass === 'interceptor' ? 2.1 : 2.6;
+      const baseDmg =
+        ship.shipClass === 'frigate'
+          ? 30
+          : ship.shipClass === 'interceptor'
+            ? 13
+            : ship.shipClass === 'colony_ship'
+              ? 5
+              : 6;
+      const dmg = Math.round(baseDmg * (isAtk ? attackerTactician : defenderTactician));
+      const beamColor = state.factions[ship.owner].accent || state.factions[ship.owner].color;
+
+      if (foes.length > 0) {
+        // Dogfight nearest enemy ship
+        let victim = foes[0];
+        let bestD = Infinity;
+        for (const f of foes) {
+          if (f.hp <= 0) continue;
+          const d = Math.hypot(f.x - ship.x, f.y - ship.y);
+          if (d < bestD) {
+            bestD = d;
+            victim = f;
+          }
+        }
+        if (victim && victim.hp > 0) {
+          ship.fireCooldown = baseFireDelay;
+          victim.hp -= dmg;
+          battle.beams.push({
+            fromX: ship.x,
+            fromY: ship.y,
+            fromZ: 54,
+            toX: victim.x,
+            toY: victim.y,
+            toZ: 54,
+            color: beamColor,
+            age: 0,
+            duration: 0.34,
+          });
+          if (!playedLaserSound) {
+            sounds.push('laser');
+            playedLaserSound = true;
+          }
+          if (victim.hp <= 0) {
+            addEffect(state, {
+              kind: 'explosion',
+              scope: 'colony',
+              asteroidId: target.id,
+              x: victim.x,
+              y: victim.y,
+              color: '#ff8a3d',
+              radius: victim.shipClass === 'frigate' ? 1.8 : 1.15,
+              duration: 0.65,
+            });
+            sounds.push('explosion');
+          }
+        }
+      } else if (isAtk && target.buildings.length > 0) {
+        // Air-to-ground strafing run against lasers -> shield gen -> command hub
+        const targetBld =
+          target.buildings.find((b) => b.type === 'defense_laser' && b.buildProgress >= 1) ??
+          target.buildings.find((b) => b.type === 'shield_gen' && b.buildProgress >= 1) ??
+          target.buildings.find((b) => b.type === 'command_hub') ??
+          target.buildings[0];
+
+        if (targetBld) {
+          ship.fireCooldown = baseFireDelay;
+          battle.beams.push({
+            fromX: ship.x,
+            fromY: ship.y,
+            fromZ: 54,
+            toX: targetBld.x,
+            toY: targetBld.y,
+            toZ: 14,
+            color: beamColor,
+            age: 0,
+            duration: 0.36,
+          });
+          if (!playedLaserSound) {
+            sounds.push('laser');
+            playedLaserSound = true;
+          }
+
+          let remainingDmg = dmg;
+          if (target.shieldCurrent > 0) {
+            const absorbed = Math.min(target.shieldCurrent, remainingDmg);
+            target.shieldCurrent = Math.max(0, Math.round(target.shieldCurrent - absorbed));
+            remainingDmg = Math.max(0, Math.round(remainingDmg - absorbed));
+            battle.shieldHitFlash = 1.0;
+          }
+          if (remainingDmg > 0) {
+            // Avoid outright vaporizing Command Hub during fleet boarding — capture happens below 62% HP!
+            if (targetBld.type === 'command_hub') {
+              targetBld.hp = Math.max(Math.round(targetBld.maxHp * 0.4), targetBld.hp - remainingDmg);
+            } else {
+              targetBld.hp -= remainingDmg;
+              if (targetBld.hp <= 0) {
+                const bIdx = target.buildings.findIndex((b) => b.id === targetBld.id);
+                if (bIdx !== -1) target.buildings.splice(bIdx, 1);
+                const tile = target.tiles[targetBld.y * target.gridSize + targetBld.x];
+                if (tile) tile.buildingId = null;
+                addEffect(state, {
+                  kind: 'explosion',
+                  scope: 'colony',
+                  asteroidId: target.id,
+                  x: targetBld.x,
+                  y: targetBld.y,
+                  color: '#ff6b3d',
+                  radius: 1.4,
+                  duration: 0.7,
+                });
+                sounds.push('explosion');
+                recomputeColonyStats(target);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Surface Point-Defense Lasers fire upward at orbiting attackers!
+    if (attackers.length > 0 && target.empStormTimer <= 0) {
+      const powerRatio =
+        target.powerConsumed <= 0
+          ? 1
+          : target.powerProduced >= target.powerConsumed
+            ? 1
+            : Math.max(0.25, target.powerProduced / target.powerConsumed);
+      const activeLasers = target.buildings.filter(
+        (b) =>
+          b.type === 'defense_laser' &&
+          b.buildProgress >= 1 &&
+          b.enabled &&
+          b.cooldown <= 0 &&
+          b.empDisabledTimer <= 0
+      );
+      for (const laser of activeLasers) {
+        const liveAtk = battle.ships.filter((s) => s.owner === battle.attackerFaction && s.hp > 0);
+        if (liveAtk.length === 0) break;
+        let victim = liveAtk[0];
+        let bestD = Infinity;
+        for (const a of liveAtk) {
+          const d = Math.hypot(a.x - laser.x, a.y - laser.y);
+          if (d < bestD) {
+            bestD = d;
+            victim = a;
+          }
+        }
+        laser.cooldown = 3.2 / (defenderTactician * Math.max(0.4, powerRatio));
+        victim.hp -= Math.round(22 * defenderTactician);
+        battle.beams.push({
+          fromX: laser.x,
+          fromY: laser.y,
+          fromZ: 18,
+          toX: victim.x,
+          toY: victim.y,
+          toZ: 54,
+          color: '#ff5252',
+          age: 0,
+          duration: 0.34,
+        });
+        if (!playedLaserSound) {
+          sounds.push('laser');
+          playedLaserSound = true;
+        }
+        if (victim.hp <= 0) {
+          addEffect(state, {
+            kind: 'explosion',
+            scope: 'colony',
+            asteroidId: target.id,
+            x: victim.x,
+            y: victim.y,
+            color: '#f0a830',
+            radius: victim.shipClass === 'frigate' ? 1.8 : 1.15,
+            duration: 0.65,
+          });
+          sounds.push('explosion');
+        }
+      }
+    }
+
+    // Prune destroyed ships
+    battle.ships = battle.ships.filter((s) => s.hp > 0);
+
+    const remainingAttackers = battle.ships.filter((s) => s.owner === battle.attackerFaction);
+    const remainingDefenders = battle.ships.filter((s) => s.owner === battle.defenderFaction);
+    const remainingLasers = target.buildings.filter(
+      (b) => b.type === 'defense_laser' && b.buildProgress >= 1 && b.enabled
+    );
+    const hub = target.buildings.find((b) => b.type === 'command_hub');
+
+    // 4. Check Battle End Conditions
+    if (remainingAttackers.length === 0) {
+      // Defenders held the asteroid!
+      returnBattleShipsToFaction(state, remainingDefenders, battle.defenderFaction, target);
+      state.battles.splice(bi, 1);
+
+      if (battle.attackerFaction === 'player' || battle.defenderFaction === 'player') {
+        sounds.push(battle.defenderFaction === 'player' ? 'complete' : 'alert');
+        pushAlert(
+          state,
+          battle.defenderFaction === 'player' ? 'success' : 'warning',
+          `Raid Repelled at ${target.name}`,
+          `${state.factions[battle.defenderFaction].name} defenses destroyed the attacking fleet over ${target.name}.`,
+          { asteroidId: target.id }
+        );
+      }
+      continue;
+    }
+
+    const defensesBroken =
+      remainingDefenders.length === 0 &&
+      remainingLasers.length === 0 &&
+      target.shieldCurrent <= 0 &&
+      (!hub || hub.hp <= hub.maxHp * 0.62 || battle.elapsedSeconds >= 18);
+
+    if (defensesBroken) {
+      // Attackers overwhelmed defenses & boarded Command Hub — Colony Captured Intact!
+      const prevOwner = battle.defenderFaction;
+      target.owner = battle.attackerFaction;
+      target.shieldCurrent = 0;
+      target.morale = 48;
+      target.thrusterTarget = null;
+      target.shipQueue = [];
+      target.missileQueue = [];
+      returnBattleShipsToFaction(state, remainingAttackers, battle.attackerFaction, target);
+
+      if (battle.attackerFaction === 'player') {
+        target.scannedByPlayer = true;
+        target.intelTimer = 99999;
+        state.stats.enemyColoniesCaptured += 1;
+      }
+      recomputeColonyStats(target);
+      state.battles.splice(bi, 1);
+
+      addEffect(state, {
+        kind: 'explosion',
+        scope: 'sector',
+        x: target.x,
+        y: target.y,
+        color: '#ff8a3d',
+        radius: target.radius * 1.8,
+        duration: 0.9,
+      });
+      sounds.push(battle.attackerFaction === 'player' ? 'complete' : 'explosion');
+
       pushAlert(
         state,
-        defenderId === 'player' ? 'success' : 'warning',
-        `Raid Repelled at ${target.name}`,
-        `${state.factions[defenderId].name} defenses held against ${state.factions[fleet.owner].name} strike wing.`,
-        { asteroidId: target.id }
+        battle.attackerFaction === 'player' ? 'success' : 'danger',
+        `${target.name} Captured!`,
+        `${state.factions[battle.attackerFaction].name} forces overwhelmed ${state.factions[prevOwner].name} defenses and seized ${target.name}!`,
+        {
+          asteroidId: target.id,
+          autoPauseKind: prevOwner === 'player' ? 'danger' : undefined,
+        }
       );
+      checkFactionEliminated(state, prevOwner);
     }
   }
 }

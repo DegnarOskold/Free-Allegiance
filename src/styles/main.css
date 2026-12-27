@@ -695,6 +695,12 @@ body,
   gap: 16px;
 }
 
+.title-card .btn.w-full {
+  white-space: normal;
+  text-align: center;
+  line-height: 1.25;
+}
+
 .title-logo {
   text-align: center;
 }
@@ -746,26 +752,26 @@ body,
   }
 
   .top-bar {
-    padding: calc(5px + var(--safe-top)) calc(8px + var(--safe-right)) 5px calc(8px + var(--safe-left));
-    gap: 5px;
+    padding: calc(5px + var(--safe-top)) calc(6px + var(--safe-right)) 5px calc(6px + var(--safe-left));
+    gap: 4px;
   }
 
   .telemetry-group {
-    gap: 4px;
+    gap: 3px;
     width: 100%;
     justify-content: space-between;
   }
 
   .stat-pill {
-    padding: 3px 6px;
-    font-size: 12px;
+    padding: 3px 5px;
+    font-size: 11px;
     gap: 3px;
   }
 
   .speed-btn {
-    min-width: 32px;
-    min-height: 34px;
-    padding: 4px 5px;
+    min-width: 26px;
+    min-height: 32px;
+    padding: 3px 4px;
     font-size: 11px;
   }
 
@@ -1065,4 +1071,48 @@ body,
   animation: tutorialPulse 1.3s ease-in-out infinite !important;
   border-color: #fde047 !important;
 }
+
+.queue-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 3px;
+  background: var(--bg-inset);
+  border: 1px solid #222d3d;
+}
+
+.queue-progress-track {
+  height: 7px;
+  background: #090d12;
+  border: 1px solid var(--border-steel);
+  border-radius: 2px;
+  overflow: hidden;
+}
+
+.queue-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--amber-dim), var(--amber));
+  transition: width 0.2s linear;
+}
+
+.queue-progress-fill.cyan {
+  background: linear-gradient(90deg, var(--cyan-dim), var(--cyan));
+}
+
+.battle-live-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 5px 10px;
+  border-radius: 4px;
+  border: 1px solid var(--red);
+  background: rgba(54, 14, 16, 0.94);
+  color: #ffe3e3;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  box-shadow: 0 3px 14px rgba(239, 83, 80, 0.35);
+}
+
 

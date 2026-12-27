@@ -6,6 +6,7 @@ import {
   dispatchFleet,
   evaluateDiplomaticProposal,
   executeEspionage,
+  getColonyRepairRatePerSec,
   getFactionColonies,
   hireAdvisor,
   launchMissile,
@@ -13,6 +14,7 @@ import {
   queueMissile,
   queueShip,
   resolvePendingProposal,
+  retreatFromBattle,
   sellOre,
   sendDiplomaticProposal,
   setAsteroidThrusterTarget,
@@ -62,7 +64,7 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     expect(home.powerProduced).toBeGreaterThan(0);
   });
 
-  it('constructs buildings, completes them over simulation ticks, extracts ore, and refunds on demolish', () => {
+  it('constructs buildings, completes them over classic 2s/day ticks, extracts ore, and refunds on demolish', () => {
     const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 77 });
     const home = getFactionColonies(state, 'player')[0];
     const emptyTile = home.tiles.find(
@@ -77,19 +79,41 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     const newBld = home.buildings[home.buildings.length - 1];
     expect(newBld.buildProgress).toBe(0);
 
-    // Advance 20 seconds of game time (Solar Collector buildTime = 18s at 1x)
+    // Advance 24 seconds of game time (Solar Collector buildTime = 22s at 1x)
     const ferriteBefore = state.factions.player.oreStock.ferrite;
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 240; i++) {
       tickGame(state, 0.1);
     }
 
     expect(newBld.buildProgress).toBe(1);
+    expect(state.stardateDay).toBeGreaterThanOrEqual(12);
     expect(state.factions.player.oreStock.ferrite).toBeGreaterThan(ferriteBefore);
 
     const creditsAfterBuild = state.factions.player.credits;
     const demoRes = demolishBuilding(state, home.id, newBld.id);
     expect(demoRes.ok).toBe(true);
     expect(state.factions.player.credits).toBeGreaterThan(creditsAfterBuild);
+  });
+
+  it('auto-repairs damaged colony buildings over time once a Repair Facility is operational', () => {
+    const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 88 });
+    const home = getFactionColonies(state, 'player')[0];
+    const hub = home.buildings.find((b) => b.type === 'command_hub')!;
+    hub.hp = Math.round(hub.maxHp * 0.5);
+
+    expect(getColonyRepairRatePerSec(state, home)).toBe(0);
+    const tile1 = home.tiles.find((t) => (t.terrain === 'rock' || t.terrain === 'vein') && !t.buildingId)!;
+    expect(placeBuilding(state, home.id, 'solar_array', tile1.x, tile1.y).ok).toBe(true);
+    const tile2 = home.tiles.find((t) => (t.terrain === 'rock' || t.terrain === 'vein') && !t.buildingId)!;
+    expect(placeBuilding(state, home.id, 'repair_bay', tile2.x, tile2.y).ok).toBe(true);
+
+    // Finish building Solar + Repair Facility (26s) + auto-repair 175 HP (~73s at 2.4 HP/s) using 8x speed
+    state.speed = 8;
+    for (let i = 0; i < 160; i++) {
+      tickGame(state, 0.1);
+    }
+    expect(getColonyRepairRatePerSec(state, home)).toBeGreaterThan(1.5);
+    expect(hub.hp).toBe(hub.maxHp);
   });
 
   it('runs TetraCorp freighter cadence (240s/48s), sells ores when docked, licenses Sci-Tek blueprints anytime, and hires advisors', () => {
@@ -138,7 +162,7 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     expect(state.factions.brak.treatyWithPlayer).toBe('war');
 
     const initialTotalHp = enemy.buildings.reduce((acc, b) => acc + b.hp, 0);
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 80; i++) {
       tickGame(state, 0.1);
     }
 
@@ -161,15 +185,62 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     const scoutRes = dispatchFleet(state, home.id, neutral.id, 'scout', { scout: 1 });
     expect(scoutRes.ok).toBe(true);
 
-    for (let i = 0; i < 40; i++) tickGame(state, 0.1);
+    for (let i = 0; i < 60; i++) tickGame(state, 0.1);
     expect(neutral.scannedByPlayer).toBe(true);
 
     const colRes = dispatchFleet(state, home.id, neutral.id, 'colonize', { colony_ship: 1 });
     expect(colRes.ok).toBe(true);
 
-    for (let i = 0; i < 80; i++) tickGame(state, 0.1);
+    for (let i = 0; i < 100; i++) tickGame(state, 0.1);
     expect(neutral.owner).toBe('player');
     expect(getFactionColonies(state, 'player').length).toBe(2);
+  });
+
+  it('resolves fleet raids as live orbital battles over time, supports RETREAT, and captures colonies intact on victory', () => {
+    const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 616 });
+    const home = getFactionColonies(state, 'player')[0];
+    const enemy = getFactionColonies(state, 'brak')[0];
+    enemy.x = home.x + 110;
+    enemy.y = home.y;
+    enemy.shieldCurrent = 0;
+    enemy.shieldMax = 0;
+    enemy.buildings = enemy.buildings.filter((b) => b.type === 'command_hub' || b.type === 'solar_array');
+    enemy.stationedShips = { scout: 0, colony_ship: 0, interceptor: 1, frigate: 0 };
+    home.stationedShips = { scout: 0, colony_ship: 0, interceptor: 4, frigate: 2 };
+
+    // 1. Dispatch raid -> upon arrival, an ActiveBattle spawns (NOT instant capture!)
+    expect(dispatchFleet(state, home.id, enemy.id, 'attack', { interceptor: 4, frigate: 2 }).ok).toBe(true);
+    for (let i = 0; i < 80; i++) {
+      tickGame(state, 0.1);
+      if (state.battles.length > 0) break;
+    }
+    expect(state.battles.length).toBe(1);
+    expect(enemy.owner).toBe('brak');
+
+    // 2. Test RETREAT withdraws surviving player ships into a returning reinforce fleet
+    const retreatRes = retreatFromBattle(state, enemy.id);
+    expect(retreatRes.ok).toBe(true);
+    expect(state.battles.length).toBe(0);
+    expect(state.fleets.some((f) => f.owner === 'player' && f.mission === 'reinforce')).toBe(true);
+
+    // 3. Let ships return, then launch full assault and watch battle play out to capture!
+    state.speed = 4;
+    for (let i = 0; i < 60; i++) tickGame(state, 0.1);
+    expect(home.stationedShips.interceptor + home.stationedShips.frigate).toBeGreaterThan(0);
+
+    expect(
+      dispatchFleet(state, home.id, enemy.id, 'attack', {
+        interceptor: home.stationedShips.interceptor,
+        frigate: home.stationedShips.frigate,
+      }).ok
+    ).toBe(true);
+
+    for (let i = 0; i < 160; i++) {
+      tickGame(state, 0.1);
+      if (enemy.owner === 'player') break;
+    }
+    expect(enemy.owner).toBe('player');
+    expect(state.battles.length).toBe(0);
   });
 
   it('steers asteroids with Mass-Driver Engine and resolves kinetic collisions', () => {

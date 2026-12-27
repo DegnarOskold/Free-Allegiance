@@ -185,6 +185,9 @@ export function importSaveFromJson(raw: string): { ok: boolean; state?: GameStat
     }
     // Ensure transient fields & newer optional defaults exist
     s.effects = [];
+    if (!Array.isArray(s.battles)) {
+      s.battles = [];
+    }
     if (!Array.isArray(s.pendingProposals)) {
       s.pendingProposals = [];
     }

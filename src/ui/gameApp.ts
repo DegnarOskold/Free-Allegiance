@@ -16,6 +16,7 @@ import {
   queueShip,
   repairBuilding,
   respondDiplomaticMessage,
+  retreatFromBattle,
   sellAllOres,
   sellOre,
   sendDiplomaticProposal,
@@ -159,6 +160,7 @@ export class GameApp {
   private lastSidePanelSig = '';
   private lastDemoHudSig = '';
   private lastTopBarSig = '';
+  private lastStageControlsSig = '';
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -300,6 +302,8 @@ export class GameApp {
         this.setSpeed(2);
       } else if (ev.key === '3') {
         this.setSpeed(4);
+      } else if (ev.key === '4') {
+        this.setSpeed(8);
       } else if (ev.key.toLowerCase() === 'm') {
         this.openTab('sector');
       } else if (ev.key.toLowerCase() === 'c') {
@@ -732,7 +736,8 @@ export class GameApp {
         soundEngine.play('click');
         this.renderAllUi(true);
         return;
-      case 'enter-colony': {
+      case 'enter-colony':
+      case 'watch-battle': {
         const id = el.dataset.id;
         if (id) {
           this.colonyAsteroidId = id;
@@ -742,6 +747,14 @@ export class GameApp {
           this.activeTab = 'colony';
           this.resetColonyCamera();
           soundEngine.play('click');
+          this.renderAllUi(true);
+        }
+        return;
+      }
+      case 'retreat-battle': {
+        const id = el.dataset.id;
+        if (id) {
+          this.notifyCommand(retreatFromBattle(this.state, id));
           this.renderAllUi(true);
         }
         return;
@@ -1330,9 +1343,21 @@ export class GameApp {
   private openColonyView(): void {
     if (!this.state) return;
     const selected = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId);
-    if (selected && (selected.owner === 'player' || selected.intelTimer > 0)) {
+    const selectedHasBattle = selected
+      ? (this.state.battles ?? []).some(
+          (b) => b.asteroidId === selected.id && (b.attackerFaction === 'player' || b.defenderFaction === 'player')
+        )
+      : false;
+    if (selected && (selected.owner === 'player' || selected.intelTimer > 0 || selectedHasBattle)) {
       this.colonyAsteroidId = selected.id;
-    } else if (!this.colonyAsteroidId || !this.state.asteroids.some((a) => a.id === this.colonyAsteroidId && a.owner === 'player')) {
+    } else if (
+      !this.colonyAsteroidId ||
+      !this.state.asteroids.some(
+        (a) =>
+          a.id === this.colonyAsteroidId &&
+          (a.owner === 'player' || (this.state!.battles ?? []).some((b) => b.asteroidId === a.id))
+      )
+    ) {
       const home = getFactionColonies(this.state, 'player')[0];
       if (!home) return;
       this.colonyAsteroidId = home.id;
@@ -1603,8 +1628,9 @@ export class GameApp {
     const net = getPlayerNetIncomePerDay(s);
     const unreadDiplo = s.diplomaticInbox.filter((m) => !m.resolved).length;
     const convoyDocked = s.market.convoyDockedTimer > 0;
+    const activeBattleCount = (s.battles ?? []).length;
     const muted = soundEngine.isMuted();
-    const sig = `${Boolean(s.isDemoMode)}:${this.activeTab}:${Math.round(s.factions.player.credits)}:${net}:${s.stardateDay}:${s.speed}:${unreadDiplo}:${convoyDocked}:${muted}`;
+    const sig = `${Boolean(s.isDemoMode)}:${this.activeTab}:${Math.round(s.factions.player.credits)}:${net}:${s.stardateDay}:${s.speed}:${unreadDiplo}:${convoyDocked}:${activeBattleCount}:${muted}`;
     if (sig === this.lastTopBarSig) return;
     this.lastTopBarSig = sig;
 
@@ -1620,7 +1646,9 @@ export class GameApp {
           <button class="btn nav-tab ${this.activeTab === 'diplomacy' ? 'btn-active' : ''}" data-action="open-tab" data-tab="diplomacy">
             DIPLOMACY ${unreadDiplo > 0 ? `<span class="badge-dot">${unreadDiplo}</span>` : ''}
           </button>
-          <button class="btn nav-tab ${this.activeTab === 'fleets' ? 'btn-active' : ''}" data-action="open-tab" data-tab="fleets">FLEETS</button>
+          <button class="btn nav-tab ${this.activeTab === 'fleets' ? 'btn-active' : ''}" data-action="open-tab" data-tab="fleets">
+            FLEETS ${activeBattleCount > 0 ? `<span class="badge-dot">⚔</span>` : ''}
+          </button>
           <button class="btn nav-tab ${this.activeTab === 'log' ? 'btn-active' : ''}" data-action="open-tab" data-tab="log">LOG</button>
         </div>
       </div>
@@ -1632,7 +1660,7 @@ export class GameApp {
         </div>
 
         <div class="stat-pill inset-box">
-          <span class="stat-label">DAY</span>
+          <span class="stat-label">D</span>
           <span class="stat-val">${s.stardateDay}</span>
         </div>
 
@@ -1641,6 +1669,7 @@ export class GameApp {
           <button class="btn speed-btn ${s.speed === 1 ? 'btn-active' : ''}" data-action="set-speed" data-speed="1">1×</button>
           <button class="btn speed-btn ${s.speed === 2 ? 'btn-active' : ''}" data-action="set-speed" data-speed="2">2×</button>
           <button class="btn speed-btn ${s.speed === 4 ? 'btn-active' : ''}" data-action="set-speed" data-speed="4">4×</button>
+          <button class="btn speed-btn ${s.speed === 8 ? 'btn-active' : ''}" data-action="set-speed" data-speed="8">8×</button>
         </div>
 
         <button class="btn speed-btn" data-action="toggle-mute" aria-label="Toggle Audio">${muted ? '🔇' : '🔊'}</button>
@@ -1659,15 +1688,47 @@ export class GameApp {
     if (!el || !this.state) return;
 
     if (this.targetMode && this.activeTab === 'sector') {
-      el.innerHTML = '';
+      if (this.lastStageControlsSig !== 'empty') {
+        el.innerHTML = '';
+        this.lastStageControlsSig = 'empty';
+      }
       return;
     }
 
     const colonies = getFactionColonies(this.state, 'player');
     const convoyDocked = this.state.market.convoyDockedTimer > 0;
     const activeCol = this.getActiveColony();
+    const playerBattles = (this.state.battles ?? []).filter(
+      (b) => b.attackerFaction === 'player' || b.defenderFaction === 'player'
+    );
 
     if (this.activeTab === 'colony' && activeCol) {
+      const battleHere = (this.state.battles ?? []).find((b) => b.asteroidId === activeCol.id);
+      const atkCnt = battleHere
+        ? battleHere.ships.filter((s) => s.owner === battleHere.attackerFaction && s.hp > 0).length
+        : 0;
+      const defCnt = battleHere
+        ? battleHere.ships.filter((s) => s.owner === battleHere.defenderFaction && s.hp > 0).length
+        : 0;
+      const canReinforceHere =
+        Boolean(battleHere && battleHere.defenderFaction === 'player') &&
+        colonies.some((c) => c.id !== activeCol.id && c.stationedShips.interceptor + c.stationedShips.frigate > 0);
+      const sig = `col:${activeCol.id}:${colonies.length}:${activeCol.powerProduced}/${activeCol.powerConsumed}:${battleHere?.id ?? 'none'}:${atkCnt}:${defCnt}:${canReinforceHere}`;
+      if (sig === this.lastStageControlsSig) return;
+      this.lastStageControlsSig = sig;
+
+      const battleBar = battleHere
+        ? (() => {
+            const atkF = this.state!.factions[battleHere.attackerFaction];
+            const defF = this.state!.factions[battleHere.defenderFaction];
+            return `<div class="battle-live-bar">
+              <span>⚔ <strong style="color:${atkF.color}">${escapeHtml(atkF.name)} ${atkCnt}</strong> vs <strong style="color:${defF.color}">${escapeHtml(defF.name)} ${defCnt}</strong></span>
+              ${battleHere.attackerFaction === 'player' ? `<button class="btn btn-sm btn-amber" data-action="retreat-battle" data-id="${activeCol.id}">RETREAT</button>` : ''}
+              ${canReinforceHere ? `<button class="btn btn-sm btn-green" data-action="quick-reinforce" data-id="${activeCol.id}">REINFORCE</button>` : ''}
+            </div>`;
+          })()
+        : '';
+
       el.innerHTML = `
         <button class="btn btn-sm" data-action="open-tab" data-tab="sector">← SECTOR</button>
         ${colonies.length > 1 ? `<button class="btn btn-sm btn-primary" data-action="cycle-colony">NEXT COLONY (${colonies.length})</button>` : ''}
@@ -1675,23 +1736,40 @@ export class GameApp {
           <span class="stat-val amber">${escapeHtml(activeCol.name)}</span>
           <span class="stat-label ${activeCol.powerProduced < activeCol.powerConsumed ? 'text-red' : 'text-cyan'}">${activeCol.powerProduced}/${activeCol.powerConsumed}MW</span>
         </div>
+        ${battleBar}
       `;
     } else {
       const sectorBadge =
         this.state.isDemoMode && this.activeDemo
           ? `SIM #${getDemoDef(this.activeDemo.demoId).number}`
           : this.state.sectorName;
+      const firstBattle = playerBattles[0];
+      const firstBattleAst = firstBattle
+        ? this.state.asteroids.find((a) => a.id === firstBattle.asteroidId)
+        : null;
+      const convoySec = convoyDocked
+        ? Math.ceil(this.state.market.convoyDockedTimer)
+        : Math.ceil(this.state.market.convoyTimer);
+      const sig = `sec:${sectorBadge}:${colonies.length}:${firstBattle?.id ?? 'none'}:${convoyDocked}:${convoySec}:${Boolean(this.state.isDemoMode)}`;
+      if (sig === this.lastStageControlsSig) return;
+      this.lastStageControlsSig = sig;
+
       el.innerHTML = `
         <div class="stat-pill steel-panel">
           <span class="stat-val">${escapeHtml(sectorBadge)}</span>
           <span class="stat-label">${colonies.length} COL</span>
         </div>
         ${
+          firstBattle && firstBattleAst
+            ? `<button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${firstBattleAst.id}">⚔ WATCH BATTLE: ${escapeHtml(firstBattleAst.name)}</button>`
+            : ''
+        }
+        ${
           convoyDocked
-            ? `<button class="btn btn-sm btn-green" data-action="open-tab" data-tab="tetracorp">CONVOY DOCKED (${Math.ceil(this.state.market.convoyDockedTimer)}s)</button>`
+            ? `<button class="btn btn-sm btn-green" data-action="open-tab" data-tab="tetracorp">CONVOY DOCKED (${convoySec}s)</button>`
             : this.state.isDemoMode
               ? ''
-              : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${Math.ceil(this.state.market.convoyTimer)}s</span></div>`
+              : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${convoySec}s</span></div>`
         }
       `;
     }
@@ -1737,7 +1815,12 @@ export class GameApp {
         ? this.getActiveColony()
         : this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
     const selBld = activeAst && this.activeTab === 'colony' ? this.getSelectedBuilding(activeAst) : null;
-    const sig = `${this.activeTab}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
+    const battleHere = activeAst ? (this.state.battles ?? []).find((b) => b.asteroidId === activeAst.id) : null;
+    const battleSig = battleHere ? `${battleHere.id}:${battleHere.ships.filter((s) => s.hp > 0).length}` : '0';
+    const queueSig = activeAst
+      ? `${activeAst.shipQueue.length}:${Math.round((activeAst.shipQueue[0]?.progress ?? 0) * 20)}:${activeAst.missileQueue.length}:${Math.round((activeAst.missileQueue[0]?.progress ?? 0) * 20)}`
+      : '0';
+    const sig = `${this.activeTab}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${queueSig}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
     if (!force && sig === this.lastSidePanelSig) return;
     this.lastSidePanelSig = sig;
 
@@ -1792,7 +1875,12 @@ export class GameApp {
         ? this.getActiveColony()
         : this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
     const selBld = activeAst && this.activeTab === 'colony' ? this.getSelectedBuilding(activeAst) : null;
-    const sig = `${this.activeTab}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
+    const battleHere = activeAst ? (this.state.battles ?? []).find((b) => b.asteroidId === activeAst.id) : null;
+    const battleSig = battleHere ? `${battleHere.id}:${battleHere.ships.filter((s) => s.hp > 0).length}` : '0';
+    const queueSig = activeAst
+      ? `${activeAst.shipQueue.length}:${Math.round((activeAst.shipQueue[0]?.progress ?? 0) * 20)}:${activeAst.missileQueue.length}:${Math.round((activeAst.missileQueue[0]?.progress ?? 0) * 20)}`
+      : '0';
+    const sig = `${this.activeTab}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${queueSig}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
 
     if (!force && sig === this.lastMobileDrawerSig) return;
     this.lastMobileDrawerSig = sig;
@@ -1886,13 +1974,14 @@ export class GameApp {
 
     const unreadDiplo = this.state.diplomaticInbox.filter((m) => !m.resolved).length;
     const convoyDocked = this.state.market.convoyDockedTimer > 0;
+    const activeBattles = (this.state.battles ?? []).length;
 
     const tabs: { id: ActiveTab; icon: string; label: string; badge?: string; green?: boolean }[] = [
       { id: 'sector', icon: '✦', label: 'SECTOR' },
       { id: 'colony', icon: '⬡', label: 'COLONY' },
       { id: 'tetracorp', icon: '◈', label: 'TRADE', badge: convoyDocked ? '!' : undefined, green: true },
       { id: 'diplomacy', icon: '⚑', label: 'DIPLO', badge: unreadDiplo > 0 ? String(unreadDiplo) : undefined },
-      { id: 'fleets', icon: '▲', label: 'FLEET' },
+      { id: 'fleets', icon: '▲', label: 'FLEET', badge: activeBattles > 0 ? '⚔' : undefined },
       { id: 'log', icon: '≡', label: 'LOG' },
     ];
 
@@ -1921,9 +2010,21 @@ export class GameApp {
     const pendingSig = this.state.pendingProposals
       .map((p) => `${p.id}:${Math.ceil(p.remainingSeconds)}`)
       .join(',');
+    const fleetsQueueSig =
+      this.activeTab === 'fleets'
+        ? getFactionColonies(this.state, 'player')
+            .map(
+              (c) =>
+                `${c.id}:${c.stationedShips.scout}/${c.stationedShips.colony_ship}/${c.stationedShips.interceptor}/${c.stationedShips.frigate}:${c.shipQueue.length}/${Math.round((c.shipQueue[0]?.progress ?? 0) * 20)}:${c.missileQueue.length}/${Math.round((c.missileQueue[0]?.progress ?? 0) * 20)}`
+            )
+            .join('|')
+        : '';
+    const battlesSig = (this.state.battles ?? [])
+      .map((b) => `${b.id}:${b.ships.filter((s) => s.hp > 0).length}`)
+      .join(',');
 
     // Avoid tearing down scrollable overlays unnecessarily unless values changed
-    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${pendingSig}:${this.state.fleets.length}:${this.state.missiles.length}:${this.state.alerts[0]?.id ?? ''}`;
+    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${pendingSig}:${this.state.fleets.length}:${this.state.missiles.length}:${battlesSig}:${fleetsQueueSig}:${this.state.alerts[0]?.id ?? ''}`;
     if (!force && sig === this.lastOverlaySignature) return;
     this.lastOverlaySignature = sig;
 

@@ -16,6 +16,7 @@ import {
 import {
   countFactionBuildings,
   evaluateDiplomaticProposal,
+  getColonyRepairRatePerSec,
   getFactionColonies,
   getOreSellMultiplier,
 } from '../engine/commands';
@@ -213,6 +214,14 @@ export function renderAsteroidInspector(
 
   const oreRows = renderAsteroidMineralsPanel(ast);
 
+  const battleHere = (state.battles ?? []).find((b) => b.asteroidId === ast.id) ?? null;
+  const battleAtkCount = battleHere
+    ? battleHere.ships.filter((s) => s.owner === battleHere.attackerFaction && s.hp > 0).length
+    : 0;
+  const battleDefCount = battleHere
+    ? battleHere.ships.filter((s) => s.owner === battleHere.defenderFaction && s.hp > 0).length
+    : 0;
+
   return `
     <div class="panel-section inset-box">
       <div class="section-header">
@@ -220,10 +229,18 @@ export function renderAsteroidInspector(
           <span class="section-title" style="color:${ownerFaction ? ownerFaction.color : '#cbd5e1'}">${escapeHtml(ast.name)}</span>
           <div class="text-dim mono" style="font-size:11px;">${rock.name} • ${ast.gridSize}×${ast.gridSize}</div>
         </div>
-        <span class="tag ${ast.owner && ast.owner !== 'player' && state.factions[ast.owner].treatyWithPlayer === 'war' ? 'tag-war' : ''}">
-          ${ownerFaction ? escapeHtml(ownerFaction.name) : 'UNCLAIMED'}
+        <span class="tag ${battleHere ? 'tag-war' : ast.owner && ast.owner !== 'player' && state.factions[ast.owner].treatyWithPlayer === 'war' ? 'tag-war' : ''}">
+          ${battleHere ? '⚔ ORBITAL BATTLE' : ownerFaction ? escapeHtml(ownerFaction.name) : 'UNCLAIMED'}
         </span>
       </div>
+
+      ${
+        battleHere
+          ? `<div class="battle-live-bar">
+              <span><strong>${escapeHtml(state.factions[battleHere.attackerFaction].name)}</strong> (${battleAtkCount}) vs <strong>${escapeHtml(state.factions[battleHere.defenderFaction].name)}</strong> (${battleDefCount})</span>
+            </div>`
+          : ''
+      }
 
       ${
         isPlayer
@@ -250,19 +267,21 @@ export function renderAsteroidInspector(
                 const canReinforceHere = playerColonies.some(
                   (c) => c.id !== ast.id && c.stationedShips.interceptor + c.stationedShips.frigate > 0
                 );
-                return `<button class="btn btn-primary" data-action="enter-colony" data-id="${ast.id}">SURFACE VIEW</button>
+                return `<button class="btn ${battleHere ? 'btn-danger' : 'btn-primary'}" data-action="${battleHere ? 'watch-battle' : 'enter-colony'}" data-id="${ast.id}">${battleHere ? '⚔ WATCH BATTLE' : 'SURFACE VIEW'}</button>
                    <button class="btn ${hasEngineHere ? 'btn-amber' : ''}" data-action="start-thruster-target" data-id="${ast.id}" ${hasEngineHere ? '' : 'disabled'}>${ast.thrusterTarget ? 'RE-AIM THRUST' : 'AIM THRUSTER'}</button>
                    ${ast.thrusterTarget ? `<button class="btn btn-sm" data-action="stop-thruster" data-id="${ast.id}">CUT ENGINES</button>` : ''}
                    ${canReinforceHere ? `<button class="btn btn-green btn-sm" data-action="quick-reinforce" data-id="${ast.id}">REINFORCE HERE</button>` : ''}
                    <button class="btn btn-sm" data-action="open-tab" data-tab="fleets">HANGAR & SILOS</button>`;
               })()
             : `
+               ${battleHere ? `<button class="btn btn-danger" data-action="watch-battle" data-id="${ast.id}">⚔ WATCH BATTLE</button>` : ''}
+               ${battleHere && battleHere.attackerFaction === 'player' ? `<button class="btn btn-amber" data-action="retreat-battle" data-id="${ast.id}">RETREAT FLEET</button>` : ''}
                ${!ast.scannedByPlayer ? `<button class="btn btn-primary" data-action="quick-scout" data-id="${ast.id}" ${hasScoutAnywhere ? '' : 'disabled'}>SEND SCOUT</button>` : ''}
                ${ast.owner === null ? `<button class="btn btn-green" data-action="quick-colonize" data-id="${ast.id}" ${hasColShipAnywhere ? '' : 'disabled'}>COLONIZE</button>` : ''}
                ${ast.owner !== null ? `<button class="btn btn-danger" data-action="quick-missile-menu" data-id="${ast.id}" ${hasSiloAnywhere ? '' : 'disabled'}>FIRE MISSILE</button>` : ''}
                ${ast.owner !== null ? `<button class="btn btn-amber" data-action="quick-attack" data-id="${ast.id}" ${hasAttackShipAnywhere ? '' : 'disabled'}>RAID FLEET</button>` : ''}
                ${ast.owner !== null ? `<button class="btn" data-action="open-espionage-target" data-id="${ast.id}">ESPIONAGE</button>` : ''}
-               ${ast.owner !== null && hasIntel ? `<button class="btn btn-sm" data-action="enter-colony" data-id="${ast.id}">RECON SURFACE</button>` : ''}
+               ${ast.owner !== null && hasIntel && !battleHere ? `<button class="btn btn-sm" data-action="enter-colony" data-id="${ast.id}">RECON SURFACE</button>` : ''}
               `
         }
       </div>
@@ -290,6 +309,7 @@ export function renderColonySidebar(
 ): string {
   const isPlayer = ast.owner === 'player';
   const faction = state.factions.player;
+  const repairRate = isPlayer ? getColonyRepairRatePerSec(state, ast) : 0;
 
   const selectedHtml = selectedBuilding
     ? renderSelectedBuildingCard(state, ast, selectedBuilding)
@@ -309,7 +329,7 @@ export function renderColonySidebar(
           <div class="build-card-meta">${locked ? 'LOCKED (BLUEPRINT)' : `${def.powerDelta >= 0 ? '+' : ''}${def.powerDelta}MW ${oreText ? '• ' + oreText : ''}`}</div>
         </button>`;
       }).join('')
-    : '<div class="text-dim mono">Reconnaissance Feed (Read-Only Enemy Surface)</div>';
+    : '<div class="text-dim mono">Live Tactical Surface Feed (Read-Only Enemy Colony)</div>';
 
   return `
     <div class="panel-section inset-box">
@@ -323,6 +343,7 @@ export function renderColonySidebar(
         <div class="kv-cell steel-panel"><span class="kv-k">SHIELD</span><span class="kv-v text-cyan">${Math.round(ast.shieldCurrent)}/${ast.shieldMax}</span></div>
         <div class="kv-cell steel-panel"><span class="kv-k">MORALE</span><span class="kv-v text-amber">${Math.round(ast.morale)}%</span></div>
       </div>
+      ${repairRate > 0 ? `<div class="tag tag-alliance">REPAIR BAY ONLINE: +${repairRate.toFixed(1)} HP/s</div>` : ''}
       ${ast.empStormTimer > 0 ? `<div class="tag tag-war">EMP DISRUPTION: ${Math.ceil(ast.empStormTimer)}s</div>` : ''}
     </div>
 
@@ -350,6 +371,24 @@ export function renderColonySidebar(
   `;
 }
 
+function renderQueueStatusBar(
+  label: string,
+  itemName: string,
+  progress: number,
+  queueLen: number,
+  colorClass: '' | 'cyan' = ''
+): string {
+  const pct = Math.min(100, Math.max(0, Math.round(progress * 100)));
+  const extra = queueLen > 1 ? ` (+${queueLen - 1} queued)` : '';
+  return `<div class="queue-box">
+    <div class="row-between mono" style="font-size:11px;">
+      <span class="${colorClass === 'cyan' ? 'text-cyan' : 'text-amber'}">${label}: ${escapeHtml(itemName)}${extra}</span>
+      <span>${pct}%</span>
+    </div>
+    <div class="queue-progress-track"><div class="queue-progress-fill ${colorClass}" style="width:${pct}%;"></div></div>
+  </div>`;
+}
+
 export function renderSelectedBuildingCard(
   state: GameState,
   ast: Asteroid,
@@ -358,12 +397,15 @@ export function renderSelectedBuildingCard(
   const def = BUILDINGS[b.type];
   const isPlayer = ast.owner === 'player';
   const f = state.factions.player;
+  const repairRate = isPlayer ? getColonyRepairRatePerSec(state, ast) : 0;
 
   let specialControls = '';
   if (isPlayer && b.buildProgress >= 1) {
     if (b.type === 'missile_silo') {
+      const activeMq = ast.missileQueue[0];
       specialControls = `
         <div class="col" style="margin-top:4px;">
+          ${activeMq ? renderQueueStatusBar('FABRICATING', WARHEADS[activeMq.warhead].name, activeMq.progress, ast.missileQueue.length, '') : ''}
           <span class="text-dim mono">FABRICATE WARHEAD (QUEUE: ${ast.missileQueue.length}/6)</span>
           <div class="action-grid">
             ${(['standard', 'emp', 'cluster', 'nuclear'] as WarheadType[])
@@ -379,8 +421,10 @@ export function renderSelectedBuildingCard(
           <button class="btn btn-danger btn-sm w-full" data-action="start-missile-target" data-id="${ast.id}">LAUNCH WARHEAD AT TARGET</button>
         </div>`;
     } else if (b.type === 'shipyard') {
+      const activeSq = ast.shipQueue[0];
       specialControls = `
         <div class="col" style="margin-top:4px;">
+          ${activeSq ? renderQueueStatusBar('CONSTRUCTING', SHIPS[activeSq.shipClass].name, activeSq.progress, ast.shipQueue.length, 'cyan') : ''}
           <span class="text-dim mono">CONSTRUCT SHIP (QUEUE: ${ast.shipQueue.length}/6)</span>
           <div class="action-grid">
             ${(['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[])
@@ -402,6 +446,11 @@ export function renderSelectedBuildingCard(
         </div>`;
     } else if (b.type === 'spy_uplink') {
       specialControls = `<button class="btn btn-primary btn-sm w-full" data-action="open-tab" data-tab="diplomacy">OPEN ESPIONAGE OPS</button>`;
+    } else if (b.type === 'repair_bay') {
+      const dmgCount = ast.buildings.filter((item) => item.buildProgress >= 1 && item.hp < item.maxHp).length;
+      specialControls = `<div class="tag ${dmgCount > 0 ? 'tag-alliance' : ''}">
+        ${dmgCount > 0 ? `AUTO-REPAIRING ${dmgCount} DAMAGED STRUCTURE${dmgCount > 1 ? 'S' : ''} (+${repairRate.toFixed(1)} HP/s)` : 'STANDBY — ALL STRUCTURES AT 100% HP'}
+      </div>`;
     }
   }
 
@@ -414,9 +463,18 @@ export function renderSelectedBuildingCard(
       <div class="text-dim" style="font-size:12px;">${def.description}</div>
       ${b.buildProgress < 1 ? `<div class="tag tag-amber">CONSTRUCTING ${Math.round(b.buildProgress * 100)}%</div>` : ''}
       ${
+        isPlayer && b.buildProgress >= 1 && b.hp < b.maxHp
+          ? repairRate > 0
+            ? `<div class="tag tag-alliance">AUTO-REPAIRING (+${repairRate.toFixed(1)} HP/s)</div>`
+            : `<div class="row-between" style="gap:6px;">
+                <span class="text-amber mono" style="font-size:11px;">DAMAGED — BUILD REPAIR BAY</span>
+                <button class="btn btn-green btn-sm" data-action="select-build" data-type="repair_bay">BUILD REP</button>
+              </div>`
+          : ''
+      }
+      ${
         isPlayer
           ? `<div class="row">
-              ${b.hp < b.maxHp ? `<button class="btn btn-green btn-sm" data-action="repair-building" data-ast="${ast.id}" data-bld="${b.id}">REPAIR</button>` : ''}
               ${b.type !== 'command_hub' ? `<button class="btn btn-sm" data-action="toggle-building" data-ast="${ast.id}" data-bld="${b.id}">${b.enabled ? 'POWER OFF' : 'POWER ON'}</button>` : ''}
               ${b.type !== 'command_hub' ? `<button class="btn btn-danger btn-sm" data-action="demolish-building" data-ast="${ast.id}" data-bld="${b.id}">DEMOLISH</button>` : ''}
             </div>`
@@ -739,6 +797,39 @@ export function renderFleetsOverlay(state: GameState): string {
   const colonies = getFactionColonies(state, 'player');
   const activeMissiles = state.missiles;
   const activeFleets = state.fleets;
+  const activeBattles = state.battles ?? [];
+
+  const battlesHtml =
+    activeBattles.length > 0
+      ? `<div class="panel-section steel-panel" style="border-color:var(--red);">
+          <div class="section-header">
+            <span class="section-title text-red">⚔ Active Orbital Battles (${activeBattles.length})</span>
+            <span class="text-dim mono">LIVE COMBAT</span>
+          </div>
+          <div class="col">
+            ${activeBattles
+              .map((btl) => {
+                const ast = state.asteroids.find((a) => a.id === btl.asteroidId);
+                const atkF = state.factions[btl.attackerFaction];
+                const defF = state.factions[btl.defenderFaction];
+                const atkCnt = btl.ships.filter((s) => s.owner === btl.attackerFaction && s.hp > 0).length;
+                const defCnt = btl.ships.filter((s) => s.owner === btl.defenderFaction && s.hp > 0).length;
+                return `<div class="row-between inset-box" style="padding:7px 9px;border-radius:3px;">
+                  <div class="mono" style="font-size:12px;">
+                    <strong class="text-amber">${escapeHtml(ast?.name ?? 'Unknown')}</strong> —
+                    <span style="color:${atkF.color}">${escapeHtml(atkF.name)} (${atkCnt})</span> vs
+                    <span style="color:${defF.color}">${escapeHtml(defF.name)} (${defCnt})</span>
+                  </div>
+                  <div class="row" style="gap:5px;flex-wrap:nowrap;">
+                    <button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${btl.asteroidId}">⚔ WATCH LIVE</button>
+                    ${btl.attackerFaction === 'player' ? `<button class="btn btn-sm btn-amber" data-action="retreat-battle" data-id="${btl.asteroidId}">RETREAT</button>` : ''}
+                  </div>
+                </div>`;
+              })
+              .join('')}
+          </div>
+        </div>`
+      : '';
 
   return `
     <div class="overlay-screen">
@@ -747,11 +838,14 @@ export function renderFleetsOverlay(state: GameState): string {
         <button class="btn btn-sm" data-action="close-overlay">✕ CLOSE</button>
       </div>
       <div class="overlay-body">
+        ${battlesHtml}
         <div class="cards-grid">
           ${colonies
             .map((c) => {
               const hasYard = c.buildings.some((b) => b.type === 'shipyard' && b.buildProgress >= 1);
               const hasSilo = c.buildings.some((b) => b.type === 'missile_silo' && b.buildProgress >= 1);
+              const activeShip = c.shipQueue[0];
+              const activeMissile = c.missileQueue[0];
               return `<div class="panel-section steel-panel">
                 <div class="section-header">
                   <span class="section-title text-cyan">${escapeHtml(c.name)}</span>
@@ -763,6 +857,8 @@ export function renderFleetsOverlay(state: GameState): string {
                   <div class="kv-cell inset-box"><span class="kv-k">HE / EMP</span><span class="kv-v">${c.missiles.standard} / ${c.missiles.emp}</span></div>
                   <div class="kv-cell inset-box"><span class="kv-k">CLU / NUKE</span><span class="kv-v">${c.missiles.cluster} / ${c.missiles.nuclear}</span></div>
                 </div>
+                ${activeShip ? renderQueueStatusBar('SHIPYARD', SHIPS[activeShip.shipClass].name, activeShip.progress, c.shipQueue.length, 'cyan') : ''}
+                ${activeMissile ? renderQueueStatusBar('SILO', WARHEADS[activeMissile.warhead].name, activeMissile.progress, c.missileQueue.length, '') : ''}
                 <div class="action-grid">
                   <button class="btn btn-sm btn-primary" data-action="start-fleet-target" data-id="${c.id}" data-mission="scout" ${c.stationedShips.scout <= 0 ? 'disabled' : ''}>SEND SCOUT</button>
                   <button class="btn btn-sm btn-green" data-action="start-fleet-target" data-id="${c.id}" data-mission="colonize" ${c.stationedShips.colony_ship <= 0 ? 'disabled' : ''}>COLONIZE</button>
@@ -1024,7 +1120,7 @@ export function renderHelpOverlay(): string {
         <div class="panel-section steel-panel">
           <div class="section-header">
             <span class="section-title">1. Mission &amp; Victory Conditions</span>
-            <span class="tag tag-amber">TIME: 8s = 1 DAY (AT 1×)</span>
+            <span class="tag tag-amber">TIME: 2s = 1 DAY (AT 1×)</span>
           </div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             You are TetraCorp's Sector Governor in a contested belt of drifting asteroids. Win the campaign via either charter milestone:
@@ -1037,13 +1133,13 @@ export function renderHelpOverlay(): string {
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">2. Colony Economy, Power, Food &amp; Morale</span></div>
+          <div class="section-header"><span class="section-title">2. Colony Economy, Power, Food &amp; Repairs</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Power (MW):</strong> Command Hubs, Solar Collectors (+22 MW), and Fusion Reactors (+75 MW) supply power. If consumption exceeds production (red MW), the colony enters <strong>brownout</strong>—mining, shipyards, and silos slow down dramatically and Aegis Shields stop recharging.</li>
+              <li><strong>Power (MW):</strong> Command Hubs, Solar Collectors (+22 MW), and Fusion Reactors (+75 MW) supply power. If consumption exceeds production (red MW), the colony enters <strong>brownout</strong>—mining, repairs, shipyards, and silos slow down dramatically and Aegis Shields stop recharging.</li>
               <li><strong>Food &amp; Population:</strong> Habitat Domes raise maximum population; Hydroponics Bays provide food. While <code>Food ≥ Population</code>, colonists grow daily and generate <strong>tax credits</strong> (scaled by Morale). If Food falls short, colonists starve and Morale drops.</li>
-              <li><strong>Upkeep &amp; Net Income:</strong> Every completed building and hired Advisor deducts daily credits. Trade Pacts (+22 Cr/d) and Alliances (+35 Cr/d) add passive daily revenue.</li>
-              <li><strong>Power Standby &amp; Salvage:</strong> Tap any structure on the isometric grid to <strong>Repair</strong> battle damage, toggle <strong>Power Off</strong> during brownouts, or <strong>Demolish</strong> (refunds 40% credit cost). Command Hubs cannot be demolished.</li>
+              <li><strong>Upkeep &amp; Net Income:</strong> Every completed building and hired Advisor deducts daily credits. Trade Pacts (+6 Cr/d) and Alliances (+10 Cr/d) add passive daily revenue.</li>
+              <li><strong>Automated Repair Facility (REP):</strong> Just like the 1996 classic, damaged structures are restored automatically over time by building a <strong>Repair Facility</strong> on that colony (stacking multiple bays or hiring the Chief Engineer speeds up repairs). Tap any building to toggle <strong>Power Off</strong> during brownouts or <strong>Demolish</strong> (40% credit salvage).</li>
             </ul>
           </div>
         </div>
@@ -1065,7 +1161,7 @@ export function renderHelpOverlay(): string {
           <div class="section-header"><span class="section-title">4. TetraCorp Freighter, Sci-Tek Blueprints &amp; Advisors</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Ore Freighter Schedule:</strong> A scheduled TetraCorp Ore Freighter arrives every <strong>30 game days (240s at 1× / 60s at 4×)</strong> and stays docked for <strong>6 days (48s)</strong>. First arrival is ~12 days into a campaign. Market prices shift (<code>▲</code>/<code>▼</code>) each time the freighter departs—hold high-value ores for peak prices, or summon an <strong>Express Freighter (250 Cr)</strong> in a cash crunch.</li>
+              <li><strong>Ore Freighter Schedule:</strong> A scheduled TetraCorp Ore Freighter arrives every <strong>120 game days (240s at 1× / 30s at 8×)</strong> and stays docked for <strong>24 days (48s)</strong>. First arrival is ~48 days into a campaign. Market prices shift (<code>▲</code>/<code>▼</code>) each time the freighter departs—hold high-value ores for peak prices, or summon an <strong>Express Freighter (250 Cr)</strong> in a cash crunch.</li>
               <li><strong>Price &amp; Speed Boosts:</strong> Each <strong>TetraCorp Relay</strong> speeds up convoys by +15% and raises ore sell prices by +8%. Trade Pacts and Alliances add +6% each.</li>
               <li><strong>Sci-Tek Blueprints (Available Anytime):</strong> Unlike ore sales, advanced blueprints can be licensed from Sci-Tek HQ <strong>at any time</strong>—no docked freighter required. Once licensed, they unlock across all your colonies permanently.</li>
             </ul>
@@ -1080,11 +1176,12 @@ export function renderHelpOverlay(): string {
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">6. Fleets, Missiles, Defenses &amp; Asteroid Engines</span></div>
+          <div class="section-header"><span class="section-title">6. Live Surface Battles, Fleets, Missiles &amp; Engines</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Point-Defense &amp; Shields:</strong> Operational <strong>Point-Defense Lasers</strong> automatically shoot down incoming missiles in range and defend against raiding fleets. <strong>Aegis Shield Generators</strong> project a rechargeable barrier that absorbs damage before buildings take hits. <strong>EMP</strong> temporarily strips shields and disables lasers/power!</li>
-              <li><strong>Capturing vs Destroying Colonies:</strong> Winning a fleet raid overwhelms defenses and <strong>captures the enemy asteroid intact</strong>. Destroying an enemy's Command Hub via missiles or kinetic collisions wipes out the colony completely.</li>
+              <li><strong>Live Orbital Surface Battles:</strong> Fleet engagements play out in real time above the isometric Colony Surface! Tap <strong>⚔ WATCH BATTLE</strong> on any contested asteroid to view ships dogfighting, Point-Defense Lasers firing upward into orbit, and Aegis Shields flashing on impact. Reinforcing fleets join live mid-fight, and attacking commanders can tap <strong>RETREAT</strong> to withdraw surviving ships.</li>
+              <li><strong>Point-Defense &amp; Shields:</strong> Operational <strong>Point-Defense Lasers</strong> automatically shoot down incoming missiles in range and fire upward at raiding fleets. <strong>Aegis Shield Generators</strong> project a rechargeable barrier that absorbs damage before buildings take hits. <strong>EMP</strong> temporarily strips shields and disables lasers/power!</li>
+              <li><strong>Capturing vs Destroying Colonies:</strong> Winning an orbital fleet raid breaks colony defenses and <strong>captures the enemy asteroid intact</strong>. Destroying an enemy's Command Hub via missiles or kinetic collisions wipes out the colony completely.</li>
               <li><strong>Mass-Driver Asteroid Engines:</strong> License Mass-Driver Thrusters and build an Engine to steer your entire asteroid across the Sector Map. You can pull rich colonies closer together—or <strong>ram an asteroid at high velocity into a rival colony</strong> for massive kinetic shockwave damage and terrain cratering!</li>
             </ul>
           </div>
@@ -1098,7 +1195,7 @@ export function renderHelpOverlay(): string {
           <div class="section-header"><span class="section-title">7. Alien Factions, Diplomacy &amp; Espionage</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Diplomatic Envoys &amp; Deliberation:</strong> Tapping any diplomatic action opens a <strong>Proposal Confirmation</strong> screen detailing real council decision factors (relations, species doctrine, military deterrence ratio, border proximity, prior treaties, war exhaustion) and estimated acceptance odds. Dispatched envoys take <strong>3–5 game days</strong> to deliberate before replying in your <strong>Subspace Comms Inbox</strong>.</li>
+              <li><strong>Diplomatic Envoys &amp; Deliberation:</strong> Tapping any diplomatic action opens a <strong>Proposal Confirmation</strong> screen detailing real council decision factors (relations, species doctrine, military deterrence ratio, border proximity, prior treaties, war exhaustion) and estimated acceptance odds. Dispatched envoys take <strong>10–18 game days (20–36s at 1×)</strong> to deliberate before replying in your <strong>Subspace Comms Inbox</strong>.</li>
               <li><strong>Treaty Progression &amp; Cooldowns:</strong> Trade Pacts build trust toward Non-Aggression Pacts, which unlock Full Sector Alliances. Active treaties cannot be spammed, Diplomatic Aid has a 25-day cooldown, rejected proposals incur a council recess, and escrowed Peace reparations are <strong>100% refunded</strong> if rejected.</li>
               <li><strong>Espionage &amp; Counter-Intel:</strong> Anyone can run <em>Deep Telemetry Tap (Recon)</em>; offensive covert ops require a <strong>Subspace Intel Array</strong>. Building an Intel Array on your own colonies also helps thwart enemy Vexari saboteurs.</li>
             </ul>
@@ -1113,8 +1210,8 @@ export function renderHelpOverlay(): string {
           <div class="section-header"><span class="section-title">8. Controls, Auto-Pause &amp; Saving</span></div>
           <div class="text-dim mono" style="line-height:1.55;font-size:12px;">
             <strong>iPhone / Touch:</strong> Single-finger drag to pan • Two-finger pinch to zoom (or + / − / FIT) • Tap asteroid to inspect Minerals &amp; Orders • In Colony View, scroll the build strip &amp; tap any tile to construct, or tap <strong>ORES</strong> to check mineral veins.<br/><br/>
-            <strong>Desktop Hotkeys:</strong> <code>Space</code> Pause • <code>1 / 2 / 3</code> Speed (1×/2×/4×) • <code>M</code> Sector Map • <code>C</code> Colony Surface • <code>WASD</code>/Arrows Pan • <code>F5</code> Quick-Save • <code>F9</code> Quick-Load • <code>Esc</code> Cancel Mode.<br/><br/>
-            <strong>Saving &amp; Cross-Device Transfer:</strong> The game autosaves every 40 days plus supports 5 manual browser slots. Open <strong>SAVE → EXPORT .JSON</strong> to save a portable file to iCloud Drive/Files and <strong>IMPORT .JSON</strong> on any other device.
+            <strong>Desktop Hotkeys:</strong> <code>Space</code> Pause • <code>1 / 2 / 3 / 4</code> Speed (1×/2×/4×/8×) • <code>M</code> Sector Map • <code>C</code> Colony Surface • <code>WASD</code>/Arrows Pan • <code>F5</code> Quick-Save • <code>F9</code> Quick-Load • <code>Esc</code> Cancel Mode.<br/><br/>
+            <strong>Saving &amp; Cross-Device Transfer:</strong> The game autosaves every 120 days plus supports 5 manual browser slots. Open <strong>SAVE → EXPORT .JSON</strong> to save a portable file to iCloud Drive/Files and <strong>IMPORT .JSON</strong> on any other device.
           </div>
         </div>
 

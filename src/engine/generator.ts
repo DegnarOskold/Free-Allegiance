@@ -499,14 +499,15 @@ export function createNewGame(options: {
     asteroids,
     missiles: [],
     fleets: [],
+    battles: [],
     effects: [],
     market: {
       prices,
       trends,
-      convoyTimer: 96, // First freighter arrives after 12 game days
+      convoyTimer: 96, // First freighter arrives after 48 game days (96s at 1x)
       convoyDockedTimer: 0,
-      convoyCycleDuration: 240, // 30 game days (monthly) between scheduled freighters
-      convoyDockedDuration: 48, // 6 game days docked window
+      convoyCycleDuration: 240, // 120 game days (240s at 1x) between scheduled freighters
+      convoyDockedDuration: 48, // 24 game days (48s at 1x) docked window
       hiredAdvisors: [],
       totalSales: 0,
       quotaTarget: cfg.quota,
