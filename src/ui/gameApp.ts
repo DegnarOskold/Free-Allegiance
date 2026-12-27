@@ -158,6 +158,7 @@ export class GameApp {
   private lastMobileDrawerSig = '';
   private lastSidePanelSig = '';
   private lastDemoHudSig = '';
+  private lastTopBarSig = '';
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -1347,7 +1348,14 @@ export class GameApp {
     if (!this.state) return;
     this.state.speed = speed;
     soundEngine.play('click');
+    if (this.activeDemo) {
+      this.evaluateActiveDemo(true);
+      this.renderDemoHud(false);
+    }
     this.renderTopBar();
+    if (this.activeDemo) {
+      this.applyDemoHighlights();
+    }
   }
 
   private getActiveColony(): Asteroid | null {
@@ -1584,7 +1592,10 @@ export class GameApp {
     const el = this.root.querySelector('#top-bar') as HTMLElement | null;
     if (!el) return;
     if (!this.state) {
-      el.innerHTML = '';
+      if (this.lastTopBarSig !== '') {
+        el.innerHTML = '';
+        this.lastTopBarSig = '';
+      }
       return;
     }
 
@@ -1593,6 +1604,9 @@ export class GameApp {
     const unreadDiplo = s.diplomaticInbox.filter((m) => !m.resolved).length;
     const convoyDocked = s.market.convoyDockedTimer > 0;
     const muted = soundEngine.isMuted();
+    const sig = `${Boolean(s.isDemoMode)}:${this.activeTab}:${Math.round(s.factions.player.credits)}:${net}:${s.stardateDay}:${s.speed}:${unreadDiplo}:${convoyDocked}:${muted}`;
+    if (sig === this.lastTopBarSig) return;
+    this.lastTopBarSig = sig;
 
     el.innerHTML = `
       <div class="brand-block">

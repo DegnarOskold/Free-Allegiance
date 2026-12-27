@@ -4,6 +4,7 @@ import {
   BUILDINGS,
   ESPIONAGE_OPS,
   ORE_LIST,
+  SECONDS_PER_DAY,
   SHIPS,
   WARHEADS,
 } from '../data/catalog';
@@ -792,7 +793,7 @@ export function evaluateDiplomaticProposal(
     risksText: '',
     allowed: true,
     costCredits: 0,
-    deliberationSeconds: 14,
+    deliberationSeconds: 28,
     factors: [],
     score: 0,
     chancePct: 50,
@@ -840,7 +841,7 @@ export function evaluateDiplomaticProposal(
     base.benefitsText = 'Raises relations by +12 to +18 (scaled by faction temperament) once delivered.';
     base.risksText = 'Costs 300 Cr upfront. Enforces a 25-day cooldown between aid shipments.';
     base.costCredits = 300;
-    base.deliberationSeconds = 10;
+    base.deliberationSeconds = 20;
     base.chancePct = f.treatyWithPlayer === 'war' ? 35 : 95;
     base.outlookLabel = f.treatyWithPlayer === 'war' ? 'UNLIKELY' : 'CERTAIN';
     factors.push({
@@ -876,7 +877,7 @@ export function evaluateDiplomaticProposal(
     base.summary = `Open shared shipping lanes and tariff exemptions between TetraCorp and ${f.name}.`;
     base.benefitsText = '+22 Cr/day trade dividend, +6% ore sale prices, and +8 relations upon ratification.';
     base.risksText = 'Rejection incurs a brief diplomatic cooldown and -4 relations.';
-    base.deliberationSeconds = 12;
+    base.deliberationSeconds = 24;
 
     if (base.allowed && f.treatyWithPlayer === 'war') {
       base.allowed = false;
@@ -906,7 +907,7 @@ export function evaluateDiplomaticProposal(
     base.summary = `Establish mutual border guarantees and missile-free buffer zones with ${f.name}.`;
     base.benefitsText = 'Deters hostile raids/tribute demands, preserves trade, and grants +8 relations once ratified.';
     base.risksText = 'Cannot be re-signed while active. Rejection sets a 16-day council cooldown.';
-    base.deliberationSeconds = 15;
+    base.deliberationSeconds = 30;
 
     if (base.allowed && f.treatyWithPlayer === 'war') {
       base.allowed = false;
@@ -932,7 +933,7 @@ export function evaluateDiplomaticProposal(
     base.summary = `Bind TetraCorp and ${f.name} into a permanent strategic alliance toward Sector Hegemony.`;
     base.benefitsText = '+35 Cr/day joint commerce, +6% ore prices, ends hostile spying, and counts toward Hegemony Victory.';
     base.risksText = 'High trust bar — requires strong relations, prior treaties, and credible fleet strength.';
-    base.deliberationSeconds = 18;
+    base.deliberationSeconds = 36;
 
     if (base.allowed && f.treatyWithPlayer === 'war') {
       base.allowed = false;
@@ -961,7 +962,7 @@ export function evaluateDiplomaticProposal(
     base.benefitsText = 'Ends active war and restores Neutral status (+25 relations).';
     base.risksText = `${peaceFee} Cr escrowed during talks (fully refunded if ${f.name} rejects peace).`;
     base.costCredits = peaceFee;
-    base.deliberationSeconds = 14;
+    base.deliberationSeconds = 28;
 
     if (base.allowed && f.treatyWithPlayer !== 'war') {
       base.allowed = false;
@@ -982,7 +983,7 @@ export function evaluateDiplomaticProposal(
     base.summary = `Issue an ultimatum demanding sector protection payments backed by your fleet strength.`;
     base.benefitsText = 'If intimidated, yields 200–450 Cr from their treasury.';
     base.risksText = 'Immediately damages relations (-18). Refusal risks an outright declaration of war!';
-    base.deliberationSeconds = 11;
+    base.deliberationSeconds = 22;
 
     if (powerRatio >= 1.7) factors.push({ label: 'Overwhelming Military Superiority', delta: 38 });
     else if (powerRatio >= 1.25) factors.push({ label: 'Superior Military Force', delta: 16 });
@@ -1059,7 +1060,7 @@ export function sendDiplomaticProposal(
     offeredCredits: assessment.costCredits,
   });
 
-  const approxDays = Math.max(2, Math.round(assessment.deliberationSeconds / 4));
+  const approxDays = Math.max(2, Math.round(assessment.deliberationSeconds / SECONDS_PER_DAY));
   return {
     ok: true,
     message: `Envoy dispatched to ${f.name} (${assessment.title}). Response expected in ~${approxDays} days.`,

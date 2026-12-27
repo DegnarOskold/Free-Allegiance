@@ -129,10 +129,10 @@ function updateAsteroidsPhysics(state: GameState, dt: number, sounds: SoundCue[]
           ast.vx *= 0.25;
           ast.vy *= 0.25;
         } else {
-          const desiredSpeed = 24;
+          const desiredSpeed = 12;
           const ax = (dx / dist) * desiredSpeed;
           const ay = (dy / dist) * desiredSpeed;
-          const blend = Math.min(1, dt * 1.4);
+          const blend = Math.min(1, dt * 1.1);
           ast.vx += (ax - ast.vx) * blend;
           ast.vy += (ay - ast.vy) * blend;
         }
@@ -192,8 +192,8 @@ function updateAsteroidsPhysics(state: GameState, dt: number, sounds: SoundCue[]
           b.vy += (impulse / b.mass) * ny;
 
           // If high-velocity impact (e.g. thruster-rammed asteroid!), deal massive kinetic damage!
-          if (impactSpeed >= 10) {
-            const kineticDmg = Math.round(impactSpeed * 14);
+          if (impactSpeed >= 6) {
+            const kineticDmg = Math.round(impactSpeed * 24);
             const midX = (a.x + b.x) / 2;
             const midY = (a.y + b.y) / 2;
             addEffect(state, {
@@ -316,7 +316,7 @@ function updateColonies(
 
     // Shield recharge
     if (ast.shieldMax > 0 && ast.empStormTimer <= 0 && powerRatio >= 0.8) {
-      ast.shieldCurrent = Math.min(ast.shieldMax, ast.shieldCurrent + dt * (5.5 + ast.shieldMax * 0.02));
+      ast.shieldCurrent = Math.min(ast.shieldMax, ast.shieldCurrent + dt * (2.2 + ast.shieldMax * 0.008));
     }
 
     // Missile queue progression
@@ -355,7 +355,7 @@ function updateColonies(
       }
     }
 
-    // Ore extraction (continuous)
+    // Ore extraction (continuous — scaled to match 8s game days)
     const activeMines = ast.buildings.filter(
       (b) => b.type === 'ore_mine' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
     );
@@ -372,7 +372,7 @@ function updateColonies(
         for (const ore of ORE_LIST) {
           if (ast.oreDeposits[ore] <= 0) continue;
           const veinBonus = veinOre === ore ? 2.15 : 1.0;
-          const baseRate = 0.095 * ast.oreRichness[ore] * veinBonus * refineryMult * minerMult * powerRatio;
+          const baseRate = 0.05 * ast.oreRichness[ore] * veinBonus * refineryMult * minerMult * powerRatio;
           const extracted = Math.min(ast.oreDeposits[ore], baseRate * dt);
           if (extracted > 0) {
             ast.oreDeposits[ore] = Number((ast.oreDeposits[ore] - extracted).toFixed(3));
@@ -525,7 +525,7 @@ function updateMissiles(state: GameState, dt: number, sounds: SoundCue[]): void 
       );
       for (const laser of lasers) {
         if (m.hp <= 0) break;
-        laser.cooldown = 1.6 / tacticianBonus;
+        laser.cooldown = 4.5 / tacticianBonus;
         m.hp -= 1;
         addEffect(state, {
           kind: 'laser',
@@ -1005,7 +1005,7 @@ function updateAIFactions(
 
     f.aiActionTimer -= dt;
     if (f.aiActionTimer > 0) continue;
-    f.aiActionTimer = (11 + Math.random() * 9) / diffAggro;
+    f.aiActionTimer = (28 + Math.random() * 18) / diffAggro;
 
     const primary = colonies[Math.floor(Math.random() * colonies.length)];
 
@@ -1125,7 +1125,7 @@ function updateAIFactions(
     }
 
     // 6. Vexari shadow espionage against player
-    f.spyCooldown -= dt * 10;
+    f.spyCooldown -= dt * 4;
     if (
       f.personality === 'shadow' &&
       f.spyCooldown <= 0 &&
@@ -1145,14 +1145,14 @@ function updateAIFactions(
           { asteroidId: target.id, factionId: fid }
         );
       } else {
-        target.empStormTimer = Math.max(target.empStormTimer, 10);
+        target.empStormTimer = Math.max(target.empStormTimer, 24);
         target.shieldCurrent = Math.round(target.shieldCurrent * 0.4);
         sounds.push('alert');
         pushAlert(
           state,
           'warning',
           'Covert Sabotage Detected!',
-          `Suspected ${f.name} agents disrupted power & shields on ${target.name} for 10s.`,
+          `Suspected ${f.name} agents disrupted power & shields on ${target.name} for 24s.`,
           { asteroidId: target.id, factionId: fid }
         );
       }

@@ -77,9 +77,9 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     const newBld = home.buildings[home.buildings.length - 1];
     expect(newBld.buildProgress).toBe(0);
 
-    // Advance 8 seconds of game time
+    // Advance 20 seconds of game time (Solar Collector buildTime = 18s at 1x)
     const ferriteBefore = state.factions.player.oreStock.ferrite;
-    for (let i = 0; i < 80; i++) {
+    for (let i = 0; i < 200; i++) {
       tickGame(state, 0.1);
     }
 
@@ -161,13 +161,13 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     const scoutRes = dispatchFleet(state, home.id, neutral.id, 'scout', { scout: 1 });
     expect(scoutRes.ok).toBe(true);
 
-    for (let i = 0; i < 30; i++) tickGame(state, 0.1);
+    for (let i = 0; i < 40; i++) tickGame(state, 0.1);
     expect(neutral.scannedByPlayer).toBe(true);
 
     const colRes = dispatchFleet(state, home.id, neutral.id, 'colonize', { colony_ship: 1 });
     expect(colRes.ok).toBe(true);
 
-    for (let i = 0; i < 40; i++) tickGame(state, 0.1);
+    for (let i = 0; i < 80; i++) tickGame(state, 0.1);
     expect(neutral.owner).toBe('player');
     expect(getFactionColonies(state, 'player').length).toBe(2);
   });

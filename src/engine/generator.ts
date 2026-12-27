@@ -360,9 +360,9 @@ export function createNewGame(options: {
       oreDeposits[ore] = Math.round((140 + rng() * 260) * richness * (gridSize / 8));
     }
 
-    // Gentle orbital drift
+    // Gentle orbital drift (classic deliberate pace, readable even at 4x)
     const angle = rng() * Math.PI * 2;
-    const driftSpeed = owner ? 1.8 + rng() * 2.2 : 2.5 + rng() * 4.5;
+    const driftSpeed = owner ? 0.7 + rng() * 0.9 : 1.0 + rng() * 1.8;
 
     const asteroid: Asteroid = {
       id: allocId('ast'),
@@ -503,10 +503,10 @@ export function createNewGame(options: {
     market: {
       prices,
       trends,
-      convoyTimer: 90, // First freighter arrives after ~22 game days
+      convoyTimer: 96, // First freighter arrives after 12 game days
       convoyDockedTimer: 0,
-      convoyCycleDuration: 240, // 60 game days (2 months) between scheduled freighters
-      convoyDockedDuration: 48, // 12 game days docked window
+      convoyCycleDuration: 240, // 30 game days (monthly) between scheduled freighters
+      convoyDockedDuration: 48, // 6 game days docked window
       hiredAdvisors: [],
       totalSales: 0,
       quotaTarget: cfg.quota,

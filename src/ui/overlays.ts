@@ -1024,7 +1024,7 @@ export function renderHelpOverlay(): string {
         <div class="panel-section steel-panel">
           <div class="section-header">
             <span class="section-title">1. Mission &amp; Victory Conditions</span>
-            <span class="tag tag-amber">TIME: 4s = 1 DAY (AT 1×)</span>
+            <span class="tag tag-amber">TIME: 8s = 1 DAY (AT 1×)</span>
           </div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             You are TetraCorp's Sector Governor in a contested belt of drifting asteroids. Win the campaign via either charter milestone:
@@ -1065,7 +1065,7 @@ export function renderHelpOverlay(): string {
           <div class="section-header"><span class="section-title">4. TetraCorp Freighter, Sci-Tek Blueprints &amp; Advisors</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Ore Freighter Schedule:</strong> A scheduled TetraCorp Ore Freighter arrives every <strong>60 game days (240s at 1×)</strong> and stays docked for <strong>12 days (48s)</strong>. First arrival is ~22 days into a campaign. Market prices shift (<code>▲</code>/<code>▼</code>) each time the freighter departs—hold high-value ores for peak prices, or summon an <strong>Express Freighter (250 Cr)</strong> in a cash crunch.</li>
+              <li><strong>Ore Freighter Schedule:</strong> A scheduled TetraCorp Ore Freighter arrives every <strong>30 game days (240s at 1× / 60s at 4×)</strong> and stays docked for <strong>6 days (48s)</strong>. First arrival is ~12 days into a campaign. Market prices shift (<code>▲</code>/<code>▼</code>) each time the freighter departs—hold high-value ores for peak prices, or summon an <strong>Express Freighter (250 Cr)</strong> in a cash crunch.</li>
               <li><strong>Price &amp; Speed Boosts:</strong> Each <strong>TetraCorp Relay</strong> speeds up convoys by +15% and raises ore sell prices by +8%. Trade Pacts and Alliances add +6% each.</li>
               <li><strong>Sci-Tek Blueprints (Available Anytime):</strong> Unlike ore sales, advanced blueprints can be licensed from Sci-Tek HQ <strong>at any time</strong>—no docked freighter required. Once licensed, they unlock across all your colonies permanently.</li>
             </ul>
@@ -1164,7 +1164,7 @@ export function renderDiplomaticProposalModal(
           ? 'var(--amber)'
           : 'var(--red)';
 
-  const approxDays = Math.max(1, Math.round(assessment.deliberationSeconds / 4));
+  const approxDays = Math.max(1, Math.round(assessment.deliberationSeconds / SECONDS_PER_DAY));
   const confirmLabel =
     action === 'declare_war'
       ? 'DECLARE WAR'

@@ -1037,7 +1037,10 @@ body,
   }
   .demo-task-list {
     flex-direction: column;
+    flex-wrap: nowrap;
     gap: 3px;
+    max-height: 120px;
+    overflow-y: auto;
   }
   .demo-task-item {
     font-size: 11px;

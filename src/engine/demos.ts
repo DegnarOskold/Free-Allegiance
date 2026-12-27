@@ -52,15 +52,15 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     id: 'colony_mining',
     number: 1,
     group: 'Foundations',
-    title: 'Colony Surface & Ore Veins',
-    durationLabel: '~1 min',
-    shortDesc: 'Descend onto an asteroid, inspect mineral veins, place a Mine on a glowing vein (2.15×), and add an Ore Refinery.',
+    title: 'Colony Surface, Time Controls & Ore Veins',
+    durationLabel: '~2 min',
+    shortDesc: 'Use Pause (⏸) to plan, place an Auto Ore Mine on a glowing vein (2.15×), Fast-Forward (2×/4×) construction, resume 1×, and add an Ore Refinery.',
     howItWorks: [
-      'Tap SURFACE VIEW (or the COLONY tab) to inspect your asteroid’s isometric grid.',
-      'Glowing colored crystal tiles are exposed mineral veins — building an Auto Ore Mine directly on a vein extracts 2.15× faster.',
+      'Free Allegiance runs at a calm, deliberate strategic pace so you can manage a large empire without overload. Use ⏸ Pause anytime while placing buildings, then 2× or 4× to fast-forward construction and 1× to resume normal speed.',
+      'Tap SURFACE VIEW (or COLONY) to inspect your isometric grid. Glowing crystal tiles are exposed mineral veins — placing an Auto Ore Mine on a vein extracts 2.15× faster.',
       'An Ore Refinery boosts every mine on the asteroid by +45% (up to 2×). Tap ORES on mobile (or scroll the sidebar on desktop) to view reserves.',
     ],
-    failTip: 'Make sure you have enough Ferrite/Titanium and place the Auto Ore Mine directly on a glowing colored crystal tile.',
+    failTip: 'Follow the rhythm: Enter Colony Surface → Pause (⏸) → Place Auto Ore Mine on a glowing vein → Fast-Forward (2×/4×) until finished → Resume 1× → Build & finish an Ore Refinery.',
     defaultTab: 'sector',
   },
   {
@@ -86,7 +86,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Send a Scout Probe to map an unknown rock’s minerals, then dispatch a Colony Transport to claim a second colony.',
     howItWorks: [
-      'Unscanned asteroids hide their ore composition. Tap an unscanned rock on the Sector Map and tap SEND SCOUT to launch a high-speed Scout Probe.',
+      'Unscanned asteroids hide their ore composition. Tap an unscanned rock on the Sector Map and tap SEND SCOUT to launch a Scout Probe (use 2×/4× while ships travel).',
       'Once scanned, check its Mineral Veins & Reserves to decide if it is worth claiming.',
       'Tap a neutral asteroid and press COLONIZE to dispatch a Colony Transport. Once established, use NEXT COLONY (or the colony list) to switch between bases.',
     ],
@@ -102,7 +102,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     shortDesc: 'License a Sci-Tek Blueprint (anytime!), hire a Sector Advisor, sell surplus ores to the docked Freighter, and build a Trade Relay.',
     howItWorks: [
       'Open the TRADE (TETRACORP) terminal. Sci-Tek Blueprints can be licensed anytime you have credits — no freighter required.',
-      'Ore sales require the scheduled TetraCorp Ore Freighter to be docked (every 60 game days, or summon an Express Freighter for 250 Cr).',
+      'Ore sales require the scheduled TetraCorp Ore Freighter to be docked (every 30 game days, or summon an Express Freighter for 250 Cr).',
       'Hire Sector Advisors for empire-wide bonuses (watch their daily Cr/d upkeep) and build a TetraCorp Relay on your colony for +8% ore prices and +15% faster freighters.',
     ],
     failTip: 'Open TRADE to license any Blueprint, hire an Advisor, sell ore while the Freighter is docked, then build a TetraCorp Relay on your colony.',
@@ -147,7 +147,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     shortDesc: 'Strip a shielded enemy colony with an Arc-Pulse EMP warhead, then land a heavy Cluster or Nuclear follow-up strike.',
     howItWorks: [
       'Heavily shielded colonies with Point-Defense Lasers shred lone HE rockets. Strike smart by opening with an Arc-Pulse EMP warhead!',
-      'An EMP hit strips Aegis Shields and blacks out enemy power & defense lasers for 18 seconds.',
+      'An EMP hit strips Aegis Shields and blacks out enemy power & defense lasers for 45 seconds.',
       'Use FIRE MISSILE from your Silo or FLEET tab to choose warheads (EMP → Cluster or Nuclear) on the Sector Map target bar.',
     ],
     failTip: 'You ran out of missiles before completing the EMP + heavy follow-up combo! Hit Retry and fire EMP first to disable their shields/lasers before launching Cluster or Nuclear.',
@@ -496,7 +496,7 @@ export function createDemoScenario(demoId: DemoId): {
       activeAsteroids = [home, brakHome];
       session.targetAsteroidId = brakHome.id;
 
-      // Stage 3 inbound enemy missiles with generous ~24–30s flight time at 1x so player can build lasers + shield!
+      // Stage 3 inbound enemy missiles with generous ~45–61s flight time at 1x (11–15s at 4x) so player can build lasers (24s) + shield (36s)!
       const offsets = [0, 75, 150];
       for (const off of offsets) {
         const mx = brakHome.x + off;
@@ -504,7 +504,7 @@ export function createDemoScenario(demoId: DemoId): {
         const dx = home.x - mx;
         const dy = home.y - my;
         const dist = Math.hypot(dx, dy);
-        const speed = 22;
+        const speed = 10;
         state.missiles.push({
           id: allocId(state, 'msl'),
           owner: 'brak',
@@ -540,7 +540,7 @@ export function createDemoScenario(demoId: DemoId): {
       maunaHome.y = 200;
       maunaHome.scannedByPlayer = true;
 
-      // Stage an inbound Mauna raid fleet heading for Frontier-Rock (~24s flight time, stronger than Frontier-Rock alone, weaker than Main-Yard reinforcements!)
+      // Stage an inbound Mauna raid fleet heading for Frontier-Rock (~34s flight time at 1x while Main-Yard reinforcements take ~12.5s!)
       state.fleets.push({
         id: allocId(state, 'flt'),
         owner: 'mauna',
@@ -550,7 +550,7 @@ export function createDemoScenario(demoId: DemoId): {
         ships: { scout: 0, colony_ship: 0, interceptor: 4, frigate: 0 },
         x: maunaHome.x,
         y: maunaHome.y,
-        speed: 18,
+        speed: 12,
         hp: 220,
         maxHp: 220,
       });
@@ -676,8 +676,24 @@ export function evaluateDemoSession(
         const t = primary.tiles[b.y * primary.gridSize + b.x];
         return t?.terrain === 'vein';
       };
-      const mineOnVein = Boolean(primary?.buildings.some((b) => isVeinMine(b) && b.buildProgress >= 1));
-      const minePct = mineOnVein ? null : buildingPct(primary, isVeinMine);
+      const minePlaced = Boolean(primary?.buildings.some((b) => isVeinMine(b)));
+      const mineFinished = Boolean(primary?.buildings.some((b) => isVeinMine(b) && b.buildProgress >= 1));
+      const minePct = mineFinished ? null : buildingPct(primary, isVeinMine);
+
+      if (!session.briefingOpen && enteredSurface && state.speed === 0 && !mineFinished) {
+        session.flags.pausedBeforeMine = true;
+      }
+      const pausedBeforeMine = Boolean(session.flags.pausedBeforeMine);
+
+      if (!session.briefingOpen && minePlaced && state.speed >= 2) {
+        session.flags.fastForwardedMine = true;
+      }
+      const fastForwardedMine = Boolean(session.flags.fastForwardedMine);
+
+      if (!session.briefingOpen && mineFinished && state.speed === 1) {
+        session.flags.resumedNormalAfterMine = true;
+      }
+      const resumedNormalAfterMine = Boolean(session.flags.resumedNormalAfterMine);
 
       const hasRefinery = Boolean(
         primary?.buildings.some((b) => b.type === 'ore_refinery' && b.buildProgress >= 1)
@@ -686,14 +702,17 @@ export function evaluateDemoSession(
 
       tasks = [
         { id: 'surface', label: 'Enter Colony Surface view', done: enteredSurface },
+        { id: 'pause', label: 'Pause the game (⏸) before building the Mine', done: pausedBeforeMine },
         {
           id: 'vein_mine',
           label:
             minePct !== null
               ? `Build Auto Ore Mine on a glowing vein (building ${minePct}%)`
               : 'Build Auto Ore Mine on a glowing vein',
-          done: mineOnVein,
+          done: mineFinished,
         },
+        { id: 'fast_forward', label: 'Fast-forward (2× or 4×) while the Mine builds', done: fastForwardedMine },
+        { id: 'resume_normal', label: 'Resume normal speed (1×) after Mine is built', done: resumedNormalAfterMine },
         {
           id: 'refinery',
           label:
@@ -708,13 +727,22 @@ export function evaluateDemoSession(
         highlightAsteroidId = primary?.id ?? null;
         highlightSelector = '[data-action="enter-colony"], [data-tab="colony"]';
         locateTab = 'colony';
-      } else if (!mineOnVein && primary) {
-        if (minePct === null) {
-          highlightTiles = primary.tiles
-            .filter((t) => t.terrain === 'vein' && t.buildingId === null)
-            .map((t) => ({ x: t.x, y: t.y }));
-          highlightSelector = '[data-action="select-build"][data-type="ore_mine"]';
-        }
+      } else if (!pausedBeforeMine) {
+        highlightSelector = '[data-action="set-speed"][data-speed="0"]';
+        locateTab = 'colony';
+      } else if (!minePlaced && primary) {
+        highlightTiles = primary.tiles
+          .filter((t) => t.terrain === 'vein' && t.buildingId === null)
+          .map((t) => ({ x: t.x, y: t.y }));
+        highlightSelector = '[data-action="select-build"][data-type="ore_mine"]';
+        locateTab = 'colony';
+      } else if (!fastForwardedMine || (!mineFinished && state.speed === 0)) {
+        highlightSelector = '[data-action="set-speed"][data-speed="2"], [data-action="set-speed"][data-speed="4"]';
+        locateTab = 'colony';
+      } else if (!mineFinished) {
+        locateTab = 'colony';
+      } else if (!resumedNormalAfterMine) {
+        highlightSelector = '[data-action="set-speed"][data-speed="1"]';
         locateTab = 'colony';
       } else if (!hasRefinery) {
         if (refPct === null) {
