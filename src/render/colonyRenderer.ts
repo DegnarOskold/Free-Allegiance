@@ -1,0 +1,657 @@
+import { BUILDINGS, ORES, ROCK_TYPES } from '../data/catalog';
+import { canPlaceBuilding } from '../engine/commands';
+import type { Asteroid, BuildingInstance, BuildingType, GameState } from '../types/game';
+
+export interface ColonyCamera {
+  offsetX: number;
+  offsetY: number;
+  zoom: number;
+}
+
+const BASE_TILE_W = 74;
+const BASE_TILE_H = 38;
+
+export function tileToIsoScreen(
+  tx: number,
+  ty: number,
+  gridSize: number,
+  width: number,
+  height: number,
+  camera: ColonyCamera
+): { x: number; y: number } {
+  const tw = BASE_TILE_W * camera.zoom;
+  const th = BASE_TILE_H * camera.zoom;
+  const originX = width / 2 + camera.offsetX;
+  const originY = height / 2 - (gridSize * th) / 2 + 24 * camera.zoom + camera.offsetY;
+  return {
+    x: originX + (tx - ty) * (tw / 2),
+    y: originY + (tx + ty) * (th / 2),
+  };
+}
+
+export function screenToIsoTile(
+  sx: number,
+  sy: number,
+  gridSize: number,
+  width: number,
+  height: number,
+  camera: ColonyCamera
+): { x: number; y: number } | null {
+  const tw = BASE_TILE_W * camera.zoom;
+  const th = BASE_TILE_H * camera.zoom;
+  const originX = width / 2 + camera.offsetX;
+  const originY = height / 2 - (gridSize * th) / 2 + 24 * camera.zoom + camera.offsetY;
+
+  const dx = sx - originX;
+  const dy = sy - originY;
+  const fx = (dx / (tw / 2) + dy / (th / 2)) / 2;
+  const fy = (dy / (th / 2) - dx / (tw / 2)) / 2;
+
+  const tx = Math.floor(fx);
+  const ty = Math.floor(fy);
+  if (tx < 0 || ty < 0 || tx >= gridSize || ty >= gridSize) return null;
+  return { x: tx, y: ty };
+}
+
+function drawIsoDiamond(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  tw: number,
+  th: number
+): void {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + tw / 2, cy + th / 2);
+  ctx.lineTo(cx, cy + th);
+  ctx.lineTo(cx - tw / 2, cy + th / 2);
+  ctx.closePath();
+}
+
+function drawIsoPrism(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  tw: number,
+  th: number,
+  heightPx: number,
+  topColor: string,
+  leftColor: string,
+  rightColor: string,
+  scale = 0.72
+): void {
+  const w = tw * scale;
+  const h = th * scale;
+  const baseCy = cy + (th - h) / 2;
+  const topCy = baseCy - heightPx;
+
+  // Left face
+  ctx.beginPath();
+  ctx.moveTo(cx - w / 2, topCy + h / 2);
+  ctx.lineTo(cx, topCy + h);
+  ctx.lineTo(cx, baseCy + h);
+  ctx.lineTo(cx - w / 2, baseCy + h / 2);
+  ctx.closePath();
+  ctx.fillStyle = leftColor;
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Right face
+  ctx.beginPath();
+  ctx.moveTo(cx + w / 2, topCy + h / 2);
+  ctx.lineTo(cx, topCy + h);
+  ctx.lineTo(cx, baseCy + h);
+  ctx.lineTo(cx + w / 2, baseCy + h / 2);
+  ctx.closePath();
+  ctx.fillStyle = rightColor;
+  ctx.fill();
+  ctx.stroke();
+
+  // Top face
+  drawIsoDiamond(ctx, cx, topCy, w, h);
+  ctx.fillStyle = topColor;
+  ctx.fill();
+  ctx.stroke();
+}
+
+function drawBuildingSprite(
+  ctx: CanvasRenderingContext2D,
+  b: BuildingInstance,
+  cx: number,
+  cy: number,
+  tw: number,
+  th: number,
+  zoom: number,
+  nowSec: number,
+  thrusterActive: boolean
+): void {
+  const buildingUnderConstruction = b.buildProgress < 1;
+
+  if (buildingUnderConstruction) {
+    // Wireframe construction scaffolding
+    const h = 18 * zoom * Math.max(0.25, b.buildProgress);
+    drawIsoPrism(
+      ctx,
+      cx,
+      cy,
+      tw,
+      th,
+      h,
+      'rgba(240, 168, 48, 0.3)',
+      'rgba(180, 118, 28, 0.45)',
+      'rgba(130, 82, 20, 0.45)',
+      0.74
+    );
+    // Progress bar above tile
+    const bw = 34 * zoom;
+    const bh = 4 * zoom;
+    ctx.fillStyle = '#090d12';
+    ctx.fillRect(cx - bw / 2, cy - h - 10 * zoom, bw, bh);
+    ctx.fillStyle = '#f0a830';
+    ctx.fillRect(cx - bw / 2, cy - h - 10 * zoom, bw * b.buildProgress, bh);
+    return;
+  }
+
+  ctx.save();
+  if (!b.enabled || b.empDisabledTimer > 0) {
+    ctx.globalAlpha = 0.6;
+  }
+
+  const centerY = cy + th / 2;
+
+  switch (b.type) {
+    case 'command_hub': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 18 * zoom, '#5d738a', '#394959', '#273340', 0.84);
+      drawIsoPrism(ctx, cx, cy - 14 * zoom, tw, th, 10 * zoom, '#7997b2', '#475c70', '#314252', 0.5);
+      // Glowing cyan core beacon
+      ctx.beginPath();
+      ctx.arc(cx, cy - 15 * zoom, 4.5 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = '#38d6d6';
+      ctx.fill();
+      // Rotating radar bar
+      const ang = nowSec * 2.2;
+      ctx.strokeStyle = '#f0a830';
+      ctx.lineWidth = 2 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx - Math.cos(ang) * 9 * zoom, cy - 22 * zoom);
+      ctx.lineTo(cx + Math.cos(ang) * 9 * zoom, cy - 22 * zoom);
+      ctx.stroke();
+      break;
+    }
+    case 'solar_array': {
+      // Twin angled solar collector wings
+      drawIsoPrism(ctx, cx, cy, tw, th, 5 * zoom, '#465463', '#2e3842', '#202830', 0.55);
+      drawIsoPrism(ctx, cx, cy - 4 * zoom, tw, th, 3 * zoom, '#2375b8', '#154d7d', '#0f3a5e', 0.84);
+      ctx.strokeStyle = 'rgba(130, 220, 255, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - tw * 0.35, cy + th * 0.42 - 6 * zoom);
+      ctx.lineTo(cx + tw * 0.35, cy + th * 0.42 - 6 * zoom);
+      ctx.stroke();
+      break;
+    }
+    case 'fusion_reactor': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 10 * zoom, '#4e5d6b', '#333e48', '#232b33', 0.8);
+      // Pulsing emerald plasma sphere
+      const pulse = 0.85 + 0.15 * Math.sin(nowSec * 6);
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 14 * zoom, 10.5 * zoom * pulse, 0, Math.PI * 2);
+      ctx.fillStyle = '#3ee08e';
+      ctx.fill();
+      ctx.strokeStyle = '#d1fae5';
+      ctx.lineWidth = 1.6 * zoom;
+      ctx.stroke();
+      break;
+    }
+    case 'habitat_dome': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 5 * zoom, '#5a6875', '#3c4752', '#2b343d', 0.82);
+      // Geodesic glass dome
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 5 * zoom, 13 * zoom, Math.PI, 0);
+      ctx.closePath();
+      const domeGrad = ctx.createRadialGradient(
+        cx - 4 * zoom,
+        centerY - 14 * zoom,
+        2 * zoom,
+        cx,
+        centerY - 5 * zoom,
+        14 * zoom
+      );
+      domeGrad.addColorStop(0, '#c7f2ff');
+      domeGrad.addColorStop(0.55, '#5ca8c9');
+      domeGrad.addColorStop(1, '#2a5870');
+      ctx.fillStyle = domeGrad;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      // Lit amber window strip
+      ctx.fillStyle = '#f8c555';
+      ctx.fillRect(cx - 7 * zoom, centerY - 9 * zoom, 14 * zoom, 2.2 * zoom);
+      break;
+    }
+    case 'hydro_farm': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 5 * zoom, '#465c52', '#2e4038', '#202e28', 0.8);
+      // Green greenhouse bay
+      ctx.beginPath();
+      ctx.ellipse(cx, centerY - 8 * zoom, 13 * zoom, 8 * zoom, 0, Math.PI, 0);
+      ctx.closePath();
+      ctx.fillStyle = '#48c774';
+      ctx.fill();
+      ctx.strokeStyle = '#a7f3d0';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      break;
+    }
+    case 'ore_mine': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 9 * zoom, '#7d6140', '#543f29', '#3b2b1a', 0.72);
+      // Industrial amber derrick crane & reciprocating drill
+      const drillBob = Math.sin(nowSec * 9) * 3 * zoom;
+      ctx.strokeStyle = '#e09b3d';
+      ctx.lineWidth = 2.4 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx - 8 * zoom, centerY - 6 * zoom);
+      ctx.lineTo(cx, centerY - 26 * zoom);
+      ctx.lineTo(cx + 8 * zoom, centerY - 6 * zoom);
+      ctx.stroke();
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 24 * zoom);
+      ctx.lineTo(cx, centerY - 6 * zoom + drillBob);
+      ctx.stroke();
+      break;
+    }
+    case 'ore_refinery': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 15 * zoom, '#8f6b36', '#5e4522', '#423017', 0.84);
+      // Twin smokestacks with amber glow
+      for (const ox of [-7, 7]) {
+        ctx.fillStyle = '#475569';
+        ctx.fillRect(cx + ox * zoom - 2.5 * zoom, centerY - 28 * zoom, 5 * zoom, 14 * zoom);
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillRect(cx + ox * zoom - 2 * zoom, centerY - 29 * zoom, 4 * zoom, 2.5 * zoom);
+      }
+      break;
+    }
+    case 'defense_laser': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 8 * zoom, '#6b474b', '#472e31', '#301e20', 0.68);
+      // Rotating twin-barrel turret
+      const rot = Math.sin(nowSec * 1.4 + b.x) * 0.8;
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 12 * zoom, 7.5 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = '#94a3b8';
+      ctx.fill();
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 2.4 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 12 * zoom);
+      ctx.lineTo(cx + Math.cos(rot - 0.7) * 14 * zoom, centerY - 12 * zoom + Math.sin(rot - 0.7) * 10 * zoom);
+      ctx.stroke();
+      break;
+    }
+    case 'shield_gen': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 10 * zoom, '#3b6478', '#254252', '#192e3a', 0.76);
+      // Glowing cyan emitter spire
+      ctx.strokeStyle = '#38d6f0';
+      ctx.lineWidth = 3 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 8 * zoom);
+      ctx.lineTo(cx, centerY - 28 * zoom);
+      ctx.stroke();
+      const r = (5 + Math.sin(nowSec * 5) * 1.5) * zoom;
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 29 * zoom, r, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(56, 214, 240, 0.85)';
+      ctx.fill();
+      break;
+    }
+    case 'missile_silo': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 12 * zoom, '#754e3c', '#4f3326', '#38231a', 0.78);
+      // Recessed silo hatch & warhead tip
+      ctx.beginPath();
+      ctx.ellipse(cx, centerY - 11 * zoom, 8 * zoom, 4.5 * zoom, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#111827';
+      ctx.fill();
+      ctx.fillStyle = '#f97316';
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 21 * zoom);
+      ctx.lineTo(cx - 3.5 * zoom, centerY - 11 * zoom);
+      ctx.lineTo(cx + 3.5 * zoom, centerY - 11 * zoom);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'shipyard': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 9 * zoom, '#5b6c7d', '#3a4654', '#27303b', 0.88);
+      // Gantry cranes
+      ctx.strokeStyle = '#f0a830';
+      ctx.lineWidth = 2.2 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx - 12 * zoom, centerY - 7 * zoom);
+      ctx.lineTo(cx - 12 * zoom, centerY - 24 * zoom);
+      ctx.lineTo(cx + 12 * zoom, centerY - 24 * zoom);
+      ctx.lineTo(cx + 12 * zoom, centerY - 7 * zoom);
+      ctx.stroke();
+      // Miniature hull inside gantry
+      ctx.fillStyle = '#cbd5e1';
+      ctx.beginPath();
+      ctx.moveTo(cx + 8 * zoom, centerY - 15 * zoom);
+      ctx.lineTo(cx - 7 * zoom, centerY - 19 * zoom);
+      ctx.lineTo(cx - 7 * zoom, centerY - 11 * zoom);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'spy_uplink': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 10 * zoom, '#5a4e73', '#3b324d', '#282136', 0.7);
+      // Parabolic dish
+      ctx.strokeStyle = '#c4b5fd';
+      ctx.lineWidth = 2 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 8 * zoom);
+      ctx.lineTo(cx, centerY - 22 * zoom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx + 3 * zoom, centerY - 24 * zoom, 8 * zoom, Math.PI * 0.7, Math.PI * 1.65);
+      ctx.strokeStyle = '#a78bfa';
+      ctx.lineWidth = 2.5 * zoom;
+      ctx.stroke();
+      break;
+    }
+    case 'asteroid_engine': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 14 * zoom, '#7d5336', '#543520', '#382314', 0.82);
+      // Massive thruster bell
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 15 * zoom, 8 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = '#1e293b';
+      ctx.fill();
+      ctx.strokeStyle = '#ff9640';
+      ctx.lineWidth = 2 * zoom;
+      ctx.stroke();
+      if (thrusterActive) {
+        const f = 0.8 + Math.sin(nowSec * 30) * 0.25;
+        ctx.beginPath();
+        ctx.arc(cx, centerY - 15 * zoom, 6 * zoom * f, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffb74d';
+        ctx.fill();
+      }
+      break;
+    }
+    case 'trade_beacon': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 9 * zoom, '#7a6c35', '#524822', '#383116', 0.72);
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 2.5 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 8 * zoom);
+      ctx.lineTo(cx, centerY - 28 * zoom);
+      ctx.stroke();
+      const blink = Math.sin(nowSec * 7) > 0;
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 29 * zoom, 3.8 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = blink ? '#fde047' : '#ca8a04';
+      ctx.fill();
+      break;
+    }
+  }
+
+  // Damage HP bar if damaged
+  if (b.hp < b.maxHp) {
+    const ratio = Math.max(0, b.hp / b.maxHp);
+    const bw = 32 * zoom;
+    const bh = 4 * zoom;
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(cx - bw / 2, cy - 28 * zoom, bw, bh);
+    ctx.fillStyle = ratio > 0.5 ? '#4ce07a' : ratio > 0.25 ? '#f0a830' : '#ef4444';
+    ctx.fillRect(cx - bw / 2, cy - 28 * zoom, bw * ratio, bh);
+  }
+
+  ctx.restore();
+}
+
+export function renderColonySurface(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  state: GameState,
+  asteroid: Asteroid,
+  camera: ColonyCamera,
+  selectedTile: { x: number; y: number } | null,
+  hoverTile: { x: number; y: number } | null,
+  buildMode: BuildingType | null,
+  nowSec: number
+): void {
+  // Deep-space star backdrop
+  ctx.fillStyle = '#070b10';
+  ctx.fillRect(0, 0, width, height);
+
+  const grad = ctx.createRadialGradient(
+    width / 2,
+    height / 2,
+    30,
+    width / 2,
+    height / 2,
+    Math.max(width, height) * 0.72
+  );
+  grad.addColorStop(0, 'rgba(30, 52, 68, 0.25)');
+  grad.addColorStop(1, 'rgba(7, 11, 16, 0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, width, height);
+
+  // Static subtle stars
+  ctx.fillStyle = 'rgba(220, 238, 255, 0.48)';
+  for (let i = 0; i < 75; i++) {
+    const sx = ((i * 197 + asteroid.shapeSeed * 7) % 1000) / 1000 * width;
+    const sy = ((i * 353 + asteroid.shapeSeed * 13) % 1000) / 1000 * height;
+    ctx.fillRect(sx, sy, i % 5 === 0 ? 2 : 1, i % 5 === 0 ? 2 : 1);
+  }
+
+  const tw = BASE_TILE_W * camera.zoom;
+  const th = BASE_TILE_H * camera.zoom;
+  const cliffH = 18 * camera.zoom;
+  const rock = ROCK_TYPES[asteroid.rockType];
+  const buildingById = new Map(asteroid.buildings.map((b) => [b.id, b]));
+
+  // Draw isometric tiles back-to-front (painter's order: x + y ascending)
+  for (let sum = 0; sum <= (asteroid.gridSize - 1) * 2; sum++) {
+    for (let x = 0; x < asteroid.gridSize; x++) {
+      const y = sum - x;
+      if (y < 0 || y >= asteroid.gridSize) continue;
+      const tile = asteroid.tiles[y * asteroid.gridSize + x];
+      if (!tile || tile.terrain === 'void') continue;
+
+      const pos = tileToIsoScreen(x, y, asteroid.gridSize, width, height, camera);
+      const cx = pos.x;
+      const cy = pos.y;
+
+      // Cliff skirts underneath exposed front edges
+      const southVoid = y + 1 >= asteroid.gridSize || asteroid.tiles[(y + 1) * asteroid.gridSize + x].terrain === 'void';
+      const eastVoid = x + 1 >= asteroid.gridSize || asteroid.tiles[y * asteroid.gridSize + (x + 1)].terrain === 'void';
+
+      if (southVoid) {
+        ctx.beginPath();
+        ctx.moveTo(cx - tw / 2, cy + th / 2);
+        ctx.lineTo(cx, cy + th);
+        ctx.lineTo(cx, cy + th + cliffH);
+        ctx.lineTo(cx - tw / 2, cy + th / 2 + cliffH);
+        ctx.closePath();
+        ctx.fillStyle = rock.edgeColor;
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      if (eastVoid) {
+        ctx.beginPath();
+        ctx.moveTo(cx + tw / 2, cy + th / 2);
+        ctx.lineTo(cx, cy + th);
+        ctx.lineTo(cx, cy + th + cliffH);
+        ctx.lineTo(cx + tw / 2, cy + th / 2 + cliffH);
+        ctx.closePath();
+        ctx.fillStyle = '#1c2128';
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Top diamond surface
+      drawIsoDiamond(ctx, cx, cy, tw, th);
+      const checker = (x + y) % 2 === 0;
+      ctx.fillStyle =
+        tile.terrain === 'crater'
+          ? '#202226'
+          : checker
+            ? rock.surfaceColor
+            : rock.highlightColor;
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(10, 14, 20, 0.45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+
+      // Crater ring
+      if (tile.terrain === 'crater') {
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + th / 2, tw * 0.24, th * 0.24, 0, 0, Math.PI * 2);
+        ctx.fillStyle = '#111317';
+        ctx.fill();
+        ctx.strokeStyle = '#475569';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Glowing ore vein crystal cluster
+      if (tile.terrain === 'vein' && tile.veinOre) {
+        const oreDef = ORES[tile.veinOre];
+        const glow = 0.65 + 0.35 * Math.sin(nowSec * 3.2 + x * 2 + y);
+        ctx.save();
+        ctx.fillStyle = oreDef.color;
+        ctx.globalAlpha = glow;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy + th * 0.22);
+        ctx.lineTo(cx + 6 * camera.zoom, cy + th * 0.56);
+        ctx.lineTo(cx, cy + th * 0.72);
+        ctx.lineTo(cx - 6 * camera.zoom, cy + th * 0.56);
+        ctx.closePath();
+        ctx.fill();
+        ctx.globalAlpha = 0.9;
+        ctx.font = `700 ${Math.round(8.5 * camera.zoom)}px "Share Tech Mono", monospace`;
+        ctx.textAlign = 'center';
+        ctx.fillStyle = oreDef.color;
+        if (!tile.buildingId) {
+          ctx.fillText(oreDef.short, cx, cy + th * 0.88);
+        }
+        ctx.restore();
+      }
+
+      // Hover or build ghost highlight
+      const isHover = hoverTile && hoverTile.x === x && hoverTile.y === y;
+      const isSelected = selectedTile && selectedTile.x === x && selectedTile.y === y;
+
+      if (buildMode && asteroid.owner === 'player') {
+        const check = canPlaceBuilding(state, asteroid.id, buildMode, x, y, 'player');
+        if (isHover || (tile.buildingId === null && tile.terrain !== 'crater')) {
+          drawIsoDiamond(ctx, cx, cy, tw, th);
+          if (isHover) {
+            ctx.fillStyle = check.ok ? 'rgba(76, 224, 122, 0.38)' : 'rgba(239, 68, 68, 0.38)';
+            ctx.fill();
+            ctx.strokeStyle = check.ok ? '#4ce07a' : '#ef4444';
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          } else if (check.ok) {
+            ctx.strokeStyle =
+              buildMode === 'ore_mine' && tile.terrain === 'vein'
+                ? 'rgba(240, 168, 48, 0.85)'
+                : 'rgba(56, 214, 214, 0.28)';
+            ctx.lineWidth = buildMode === 'ore_mine' && tile.terrain === 'vein' ? 2 : 1;
+            ctx.stroke();
+          }
+        }
+      } else if (isSelected || isHover) {
+        drawIsoDiamond(ctx, cx, cy, tw, th);
+        ctx.fillStyle = isSelected ? 'rgba(240, 168, 48, 0.24)' : 'rgba(56, 214, 214, 0.16)';
+        ctx.fill();
+        ctx.strokeStyle = isSelected ? '#f0a830' : '#38d6d6';
+        ctx.lineWidth = isSelected ? 2.2 : 1.4;
+        ctx.stroke();
+      }
+
+      // Building on tile
+      if (tile.buildingId) {
+        const b = buildingById.get(tile.buildingId);
+        if (b) {
+          drawBuildingSprite(
+            ctx,
+            b,
+            cx,
+            cy,
+            tw,
+            th,
+            camera.zoom,
+            nowSec,
+            asteroid.thrusterTarget !== null
+          );
+        }
+      }
+    }
+  }
+
+  // Clean top-pass building labels so neighboring sprites never clip tags
+  if (camera.zoom >= 0.72) {
+    const fontSize = Math.max(8, Math.round(9 * camera.zoom));
+    ctx.font = `700 ${fontSize}px "Share Tech Mono", monospace`;
+    ctx.textAlign = 'center';
+    for (const b of asteroid.buildings) {
+      if (b.buildProgress < 1) continue;
+      const pos = tileToIsoScreen(b.x, b.y, asteroid.gridSize, width, height, camera);
+      const label = BUILDINGS[b.type].short;
+      const bw = ctx.measureText(label).width + 6;
+      const bh = fontSize + 3;
+      const lx = pos.x;
+      const ly = pos.y + th - 2 * camera.zoom;
+      ctx.fillStyle = 'rgba(7, 11, 16, 0.82)';
+      ctx.fillRect(lx - bw / 2, ly - bh + 2, bw, bh);
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(label, lx, ly);
+    }
+  }
+
+  // Colony-wide Aegis shield energy dome shimmer
+  if (asteroid.shieldCurrent > 0 && asteroid.empStormTimer <= 0) {
+    const mid = tileToIsoScreen(
+      (asteroid.gridSize - 1) / 2,
+      (asteroid.gridSize - 1) / 2,
+      asteroid.gridSize,
+      width,
+      height,
+      camera
+    );
+    const rx = (asteroid.gridSize * tw) / 2.2;
+    const ry = (asteroid.gridSize * th) / 1.85;
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(mid.x, mid.y + th * 0.35, rx, ry, 0, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(56, 214, 240, ${0.32 + 0.15 * Math.sin(nowSec * 3.5)})`;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(56, 214, 240, 0.045)';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Colony surface combat visual effects
+  for (const fx of state.effects) {
+    if (fx.scope !== 'colony' || fx.asteroidId !== asteroid.id) continue;
+    const pos = tileToIsoScreen(fx.x, fx.y, asteroid.gridSize, width, height, camera);
+    const p = Math.min(1, fx.age / fx.duration);
+    const alpha = 1 - p;
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.beginPath();
+    ctx.arc(pos.x, pos.y + th * 0.3, (14 + p * 28) * camera.zoom, 0, Math.PI * 2);
+    ctx.fillStyle = fx.color;
+    ctx.fill();
+    ctx.restore();
+  }
+}

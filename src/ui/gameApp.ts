@@ -1,0 +1,1531 @@
+import { soundEngine } from '../audio/soundEngine';
+import { BUILDING_ORDER, BUILDINGS, WARHEADS } from '../data/catalog';
+import {
+  buyBlueprint,
+  clearAsteroidThruster,
+  demolishBuilding,
+  diplomacyAction,
+  dismissAdvisor,
+  dispatchFleet,
+  executeEspionage,
+  getFactionColonies,
+  getPlayerNetIncomePerDay,
+  hireAdvisor,
+  launchMissile,
+  placeBuilding,
+  queueMissile,
+  queueShip,
+  repairBuilding,
+  respondDiplomaticMessage,
+  sellAllOres,
+  sellOre,
+  setAsteroidThrusterTarget,
+  summonEmergencyConvoy,
+  toggleBuildingEnabled,
+  type CommandResult,
+} from '../engine/commands';
+import { createNewGame } from '../engine/generator';
+import {
+  AUTOSAVE_SLOT,
+  deleteSaveSlot,
+  importSaveFromJson,
+  loadGameFromSlot,
+  saveGameToSlot,
+  triggerSaveDownload,
+} from '../engine/saveSystem';
+import { tickGame } from '../engine/simulation';
+import {
+  renderColonySurface,
+  screenToIsoTile,
+  type ColonyCamera,
+} from '../render/colonyRenderer';
+import {
+  pickAsteroidAtScreen,
+  renderSectorMap,
+  screenToWorld,
+  type Camera2D,
+  type TargetModeOverlay,
+} from '../render/sectorRenderer';
+import {
+  escapeHtml,
+  renderAsteroidInspector,
+  renderColonySidebar,
+  renderDiplomacyOverlay,
+  renderFleetsOverlay,
+  renderHelpOverlay,
+  renderLogAndSettingsOverlay,
+  renderOutcomeOverlay,
+  renderSaveLoadOverlay,
+  renderSelectedBuildingCard,
+  renderTetraCorpOverlay,
+  renderTitleScreen,
+} from './overlays';
+import type {
+  AdvisorId,
+  Asteroid,
+  BlueprintId,
+  BuildingType,
+  Difficulty,
+  EspionageOpType,
+  FactionId,
+  GameSpeed,
+  GameState,
+  OreType,
+  SectorSize,
+  ShipClass,
+  WarheadType,
+} from '../types/game';
+
+type ActiveTab = 'sector' | 'colony' | 'tetracorp' | 'diplomacy' | 'fleets' | 'log';
+
+interface PendingTargetMode extends TargetModeOverlay {
+  warhead?: WarheadType;
+  mission?: 'scout' | 'colonize' | 'attack' | 'reinforce';
+}
+
+interface ToastMessage {
+  id: number;
+  title: string;
+  detail: string;
+  severity: 'info' | 'success' | 'warning' | 'danger';
+  expiresAt: number;
+}
+
+export class GameApp {
+  private root: HTMLElement;
+  private state: GameState | null = null;
+
+  // Title menu selections
+  private newDifficulty: Difficulty = 'commander';
+  private newSectorSize: SectorSize = 'standard';
+
+  // Active view state
+  private activeTab: ActiveTab = 'sector';
+  private showSavesModal = false;
+  private showHelpModal = false;
+  private selectedAsteroidId: string | null = null;
+  private colonyAsteroidId: string | null = null;
+  private selectedTile: { x: number; y: number } | null = null;
+  private hoverTile: { x: number; y: number } | null = null;
+  private buildMode: BuildingType | null = null;
+  private targetMode: PendingTargetMode | null = null;
+  private spyTargetAsteroidId: string | null = null;
+  private mobileDrawerExpanded = true;
+
+  // Cameras
+  private sectorCam: Camera2D = { x: 780, y: 540, zoom: 0.72 };
+  private colonyCam: ColonyCamera = { offsetX: 0, offsetY: 0, zoom: 1.0 };
+
+  // Canvas & pointer gesture tracking
+  private canvas: HTMLCanvasElement | null = null;
+  private ctx: CanvasRenderingContext2D | null = null;
+  private fileInput: HTMLInputElement;
+  private activePointers = new Map<number, { x: number; y: number }>();
+  private dragStart: { x: number; y: number; moved: boolean } | null = null;
+  private lastPinchDist: number | null = null;
+  private keysDown = new Set<string>();
+
+  // Toasts & loop timing
+  private toasts: ToastMessage[] = [];
+  private nextToastId = 1;
+  private lastFrameMs = 0;
+  private lastHudRefreshMs = 0;
+  private rafId = 0;
+  private lastOverlaySignature = '';
+
+  constructor(root: HTMLElement) {
+    this.root = root;
+    this.fileInput = document.createElement('input');
+    this.fileInput.type = 'file';
+    this.fileInput.accept = '.json,application/json';
+    this.fileInput.style.display = 'none';
+    this.fileInput.addEventListener('change', () => this.handleImportFileSelected());
+    document.body.appendChild(this.fileInput);
+
+    this.mountShell();
+    this.bindGlobalEvents();
+    this.renderAllUi(true);
+
+    this.lastFrameMs = performance.now();
+    this.loop(this.lastFrameMs);
+  }
+
+  private mountShell(): void {
+    this.root.innerHTML = `
+      <div class="hud-shell">
+        <header id="top-bar" class="top-bar"></header>
+        <div class="workspace">
+          <main class="stage-wrap" id="stage-wrap">
+            <canvas id="game-canvas" class="game-canvas"></canvas>
+            <div id="stage-top-left" class="stage-top-left"></div>
+            <div id="target-banner-root"></div>
+            <div class="stage-zoom">
+              <button class="btn zoom-btn" data-action="zoom-in" aria-label="Zoom In">+</button>
+              <button class="btn zoom-btn" data-action="zoom-out" aria-label="Zoom Out">−</button>
+              <button class="btn zoom-btn" data-action="zoom-reset" aria-label="Reset View" style="font-size:11px;">FIT</button>
+            </div>
+            <div id="toast-stack" class="toast-stack"></div>
+          </main>
+          <aside id="side-panel" class="side-panel steel-panel"></aside>
+        </div>
+        <section id="mobile-drawer" class="mobile-drawer"></section>
+        <nav id="mobile-bottom-nav" class="mobile-bottom-nav"></nav>
+        <div id="overlay-root"></div>
+        <div id="modal-root"></div>
+      </div>
+    `;
+
+    this.canvas = this.root.querySelector('#game-canvas') as HTMLCanvasElement;
+    this.ctx = this.canvas.getContext('2d');
+    this.bindCanvasEvents();
+    this.resizeCanvas();
+  }
+
+  private resizeCanvas(): void {
+    if (!this.canvas) return;
+    const wrap = this.root.querySelector('#stage-wrap') as HTMLElement | null;
+    if (!wrap) return;
+    const rect = wrap.getBoundingClientRect();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+    if (this.canvas.width !== Math.floor(w * dpr) || this.canvas.height !== Math.floor(h * dpr)) {
+      this.canvas.width = Math.floor(w * dpr);
+      this.canvas.height = Math.floor(h * dpr);
+    }
+  }
+
+  private bindGlobalEvents(): void {
+    let lastWasMobile = window.innerWidth < 860;
+    window.addEventListener('resize', () => {
+      this.resizeCanvas();
+      const isMobile = window.innerWidth < 860;
+      if (isMobile !== lastWasMobile && this.state) {
+        lastWasMobile = isMobile;
+        if (this.activeTab === 'colony') {
+          this.resetColonyCamera();
+        } else {
+          const sel = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId);
+          if (sel) {
+            this.sectorCam.x = sel.x;
+            this.sectorCam.y = sel.y;
+          } else {
+            this.resetSectorCamera();
+          }
+        }
+      }
+    });
+
+    // Unlock WebAudio on first user gesture (essential for iOS Safari)
+    const unlockOnce = () => {
+      soundEngine.unlock();
+      window.removeEventListener('pointerdown', unlockOnce);
+      window.removeEventListener('keydown', unlockOnce);
+    };
+    window.addEventListener('pointerdown', unlockOnce, { passive: true });
+    window.addEventListener('keydown', unlockOnce);
+
+    // Delegated UI click handler
+    this.root.addEventListener('click', (ev) => {
+      const target = (ev.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
+      if (!target) return;
+      const action = target.dataset.action;
+      if (!action) return;
+      this.handleAction(action, target);
+    });
+
+    // Spy target dropdown change
+    this.root.addEventListener('change', (ev) => {
+      const el = ev.target as HTMLElement | null;
+      if (el?.id === 'spy-target-select') {
+        this.spyTargetAsteroidId = (el as HTMLSelectElement).value;
+      }
+    });
+
+    // Desktop keyboard shortcuts
+    window.addEventListener('keydown', (ev) => {
+      this.keysDown.add(ev.key.toLowerCase());
+      if (!this.state || this.showSavesModal || this.showHelpModal) {
+        if (ev.key === 'Escape') {
+          this.showSavesModal = false;
+          this.showHelpModal = false;
+          this.renderModals();
+        }
+        return;
+      }
+
+      if (ev.key === ' ') {
+        ev.preventDefault();
+        this.setSpeed(this.state.speed === 0 ? 1 : 0);
+      } else if (ev.key === '1') {
+        this.setSpeed(1);
+      } else if (ev.key === '2') {
+        this.setSpeed(2);
+      } else if (ev.key === '3') {
+        this.setSpeed(4);
+      } else if (ev.key.toLowerCase() === 'm') {
+        this.openTab('sector');
+      } else if (ev.key.toLowerCase() === 'c') {
+        this.openColonyView();
+      } else if (ev.key === 'Escape') {
+        if (this.targetMode) {
+          this.targetMode = null;
+          this.renderAllUi(true);
+        } else if (this.buildMode) {
+          this.buildMode = null;
+          this.renderAllUi(true);
+        } else if (this.activeTab !== 'sector' && this.activeTab !== 'colony') {
+          this.activeTab = 'sector';
+          this.renderAllUi(true);
+        }
+      } else if (ev.key === 'F5') {
+        ev.preventDefault();
+        const res = saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
+        this.pushToast('Quick-Save', res.message, res.ok ? 'success' : 'warning');
+      } else if (ev.key === 'F9') {
+        ev.preventDefault();
+        this.loadSlot(AUTOSAVE_SLOT);
+      }
+    });
+
+    window.addEventListener('keyup', (ev) => {
+      this.keysDown.delete(ev.key.toLowerCase());
+    });
+  }
+
+  private bindCanvasEvents(): void {
+    const canvas = this.canvas;
+    if (!canvas) return;
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      if (!this.state) return;
+      canvas.setPointerCapture(ev.pointerId);
+      const rect = canvas.getBoundingClientRect();
+      const px = ev.clientX - rect.left;
+      const py = ev.clientY - rect.top;
+      this.activePointers.set(ev.pointerId, { x: px, y: py });
+
+      if (this.activePointers.size === 1) {
+        this.dragStart = { x: px, y: py, moved: false };
+        this.lastPinchDist = null;
+      } else if (this.activePointers.size === 2) {
+        const pts = [...this.activePointers.values()];
+        this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.dragStart) this.dragStart.moved = true;
+      }
+    });
+
+    canvas.addEventListener('pointermove', (ev) => {
+      if (!this.state) return;
+      const rect = canvas.getBoundingClientRect();
+      const px = ev.clientX - rect.left;
+      const py = ev.clientY - rect.top;
+
+      // Hover tile preview on desktop mouse in Colony view
+      if (this.activePointers.size === 0 && this.activeTab === 'colony') {
+        const ast = this.getActiveColony();
+        if (ast) {
+          this.hoverTile = screenToIsoTile(px, py, ast.gridSize, rect.width, rect.height, this.colonyCam);
+        }
+        return;
+      }
+
+      const prev = this.activePointers.get(ev.pointerId);
+      if (!prev) return;
+      const dx = px - prev.x;
+      const dy = py - prev.y;
+      this.activePointers.set(ev.pointerId, { x: px, y: py });
+
+      if (this.activePointers.size === 2) {
+        // Two-finger pinch-to-zoom & pan (iPhone 17!)
+        const pts = [...this.activePointers.values()];
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.lastPinchDist && this.lastPinchDist > 8) {
+          const factor = dist / this.lastPinchDist;
+          this.applyZoom(factor);
+        }
+        this.lastPinchDist = dist;
+        return;
+      }
+
+      if (this.activePointers.size === 1 && this.dragStart) {
+        if (Math.hypot(px - this.dragStart.x, py - this.dragStart.y) > 9) {
+          this.dragStart.moved = true;
+        }
+        if (this.dragStart.moved) {
+          if (this.activeTab === 'sector') {
+            this.sectorCam.x -= dx / this.sectorCam.zoom;
+            this.sectorCam.y -= dy / this.sectorCam.zoom;
+            this.clampSectorCam();
+          } else if (this.activeTab === 'colony') {
+            this.colonyCam.offsetX += dx;
+            this.colonyCam.offsetY += dy;
+          }
+        }
+      }
+    });
+
+    const handleEnd = (ev: PointerEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const px = ev.clientX - rect.left;
+      const py = ev.clientY - rect.top;
+      const wasSingleTap =
+        this.activePointers.size === 1 && this.dragStart !== null && !this.dragStart.moved;
+      this.activePointers.delete(ev.pointerId);
+      if (this.activePointers.size < 2) {
+        this.lastPinchDist = null;
+      }
+      if (this.activePointers.size === 0) {
+        this.dragStart = null;
+      }
+
+      if (wasSingleTap && this.state) {
+        this.handleCanvasTap(px, py, rect.width, rect.height);
+      }
+    };
+
+    canvas.addEventListener('pointerup', handleEnd);
+    canvas.addEventListener('pointercancel', handleEnd);
+
+    canvas.addEventListener(
+      'wheel',
+      (ev) => {
+        if (!this.state) return;
+        ev.preventDefault();
+        const factor = ev.deltaY < 0 ? 1.12 : 0.89;
+        this.applyZoom(factor);
+      },
+      { passive: false }
+    );
+  }
+
+  private handleCanvasTap(sx: number, sy: number, width: number, height: number): void {
+    if (!this.state) return;
+
+    if (this.activeTab === 'sector') {
+      // Handle thruster coordinate targeting
+      if (this.targetMode?.kind === 'thruster' && this.targetMode.fromAsteroidId) {
+        const world = screenToWorld(sx, sy, width, height, this.sectorCam);
+        const res = setAsteroidThrusterTarget(this.state, this.targetMode.fromAsteroidId, world.x, world.y);
+        this.notifyCommand(res);
+        this.targetMode = null;
+        this.renderAllUi(true);
+        return;
+      }
+
+      const hit = pickAsteroidAtScreen(this.state, sx, sy, width, height, this.sectorCam, 18);
+
+      // Handle missile or fleet target selection
+      if (this.targetMode && hit) {
+        if (this.targetMode.kind === 'missile' && this.targetMode.fromAsteroidId) {
+          const wh = this.targetMode.warhead ?? 'standard';
+          const res = launchMissile(this.state, this.targetMode.fromAsteroidId, hit.id, wh, 'player');
+          this.notifyCommand(res);
+          this.targetMode = null;
+          this.renderAllUi(true);
+          return;
+        }
+        if (this.targetMode.kind === 'fleet' && this.targetMode.fromAsteroidId) {
+          const from = this.state.asteroids.find((a) => a.id === this.targetMode!.fromAsteroidId);
+          if (from) {
+            const mission = this.targetMode.mission ?? 'attack';
+            const ships: Partial<Record<ShipClass, number>> =
+              mission === 'scout'
+                ? { scout: 1 }
+                : mission === 'colonize'
+                  ? { colony_ship: 1, interceptor: Math.min(1, from.stationedShips.interceptor) }
+                  : {
+                      interceptor: from.stationedShips.interceptor,
+                      frigate: from.stationedShips.frigate,
+                    };
+            const res = dispatchFleet(this.state, from.id, hit.id, mission, ships, 'player');
+            this.notifyCommand(res);
+          }
+          this.targetMode = null;
+          this.renderAllUi(true);
+          return;
+        }
+      }
+
+      if (hit) {
+        this.selectedAsteroidId = hit.id;
+        this.mobileDrawerExpanded = true;
+        soundEngine.play('click');
+      } else {
+        this.selectedAsteroidId = null;
+      }
+      this.renderAllUi(true);
+      return;
+    }
+
+    if (this.activeTab === 'colony') {
+      const ast = this.getActiveColony();
+      if (!ast) return;
+      const tile = screenToIsoTile(sx, sy, ast.gridSize, width, height, this.colonyCam);
+      if (!tile) {
+        this.selectedTile = null;
+        this.renderAllUi(true);
+        return;
+      }
+
+      if (this.buildMode && ast.owner === 'player') {
+        const res = placeBuilding(this.state, ast.id, this.buildMode, tile.x, tile.y, 'player');
+        this.notifyCommand(res);
+        if (res.ok) {
+          this.selectedTile = tile;
+          // Keep build mode active for rapid placement unless unique structure
+          if (BUILDINGS[this.buildMode].uniquePerAsteroid) {
+            this.buildMode = null;
+          }
+        }
+        this.renderAllUi(true);
+        return;
+      }
+
+      this.selectedTile = tile;
+      this.mobileDrawerExpanded = true;
+      soundEngine.play('click');
+      this.renderAllUi(true);
+    }
+  }
+
+  private handleAction(action: string, el: HTMLElement): void {
+    switch (action) {
+      case 'set-new-difficulty':
+        this.newDifficulty = el.dataset.val as Difficulty;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'set-new-size':
+        this.newSectorSize = el.dataset.val as SectorSize;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'start-new-game':
+        this.startNewCampaign();
+        return;
+      case 'continue-recent':
+        if (el.dataset.slot) this.loadSlot(el.dataset.slot);
+        return;
+      case 'open-title-saves':
+      case 'open-saves':
+        this.showSavesModal = true;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'close-saves':
+        this.showSavesModal = false;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'open-help':
+        this.showHelpModal = true;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'close-help':
+        this.showHelpModal = false;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'open-import-file':
+        this.fileInput.value = '';
+        this.fileInput.click();
+        return;
+      case 'return-to-title':
+        if (this.state) {
+          saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
+        }
+        this.state = null;
+        this.showSavesModal = false;
+        this.targetMode = null;
+        this.buildMode = null;
+        this.renderAllUi(true);
+        return;
+      case 'toggle-mute':
+        soundEngine.toggleMute();
+        this.renderTopBar();
+        return;
+      case 'toggle-ambient':
+        soundEngine.toggleAmbient();
+        this.renderOverlay(true);
+        return;
+      case 'zoom-in':
+        this.applyZoom(1.22);
+        return;
+      case 'zoom-out':
+        this.applyZoom(0.82);
+        return;
+      case 'zoom-reset':
+        this.resetCamera();
+        return;
+    }
+
+    if (!this.state) {
+      if (action === 'load-slot' && el.dataset.slot) this.loadSlot(el.dataset.slot);
+      if (action === 'delete-slot' && el.dataset.slot) {
+        deleteSaveSlot(el.dataset.slot);
+        this.renderModals();
+      }
+      return;
+    }
+
+    switch (action) {
+      case 'set-speed':
+        this.setSpeed(Number(el.dataset.speed) as GameSpeed);
+        return;
+      case 'open-tab': {
+        const tab = el.dataset.tab as ActiveTab;
+        if (tab === 'colony') {
+          this.openColonyView();
+        } else {
+          this.openTab(tab);
+        }
+        return;
+      }
+      case 'close-overlay':
+        this.activeTab = this.colonyAsteroidId && this.activeTab === 'colony' ? 'colony' : 'sector';
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      case 'enter-colony': {
+        const id = el.dataset.id;
+        if (id) {
+          this.colonyAsteroidId = id;
+          this.selectedAsteroidId = id;
+          this.selectedTile = null;
+          this.buildMode = null;
+          this.activeTab = 'colony';
+          this.resetColonyCamera();
+          soundEngine.play('click');
+          this.renderAllUi(true);
+        }
+        return;
+      }
+      case 'cycle-colony': {
+        const colonies = getFactionColonies(this.state, 'player');
+        if (colonies.length === 0) return;
+        const idx = colonies.findIndex((c) => c.id === this.colonyAsteroidId);
+        const next = colonies[(idx + 1) % colonies.length];
+        this.colonyAsteroidId = next.id;
+        this.selectedAsteroidId = next.id;
+        this.selectedTile = null;
+        this.resetColonyCamera();
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'toggle-mobile-drawer':
+        this.mobileDrawerExpanded = !this.mobileDrawerExpanded;
+        this.renderMobileDrawer();
+        return;
+      case 'dismiss-selection':
+        this.selectedAsteroidId = null;
+        this.selectedTile = null;
+        this.buildMode = null;
+        this.renderAllUi(true);
+        return;
+      case 'focus-asteroid': {
+        const ast = this.state.asteroids.find((a) => a.id === el.dataset.id);
+        if (ast) {
+          this.activeTab = 'sector';
+          this.selectedAsteroidId = ast.id;
+          this.sectorCam.x = ast.x;
+          this.sectorCam.y = ast.y;
+          this.sectorCam.zoom = Math.max(0.8, this.sectorCam.zoom);
+          this.renderAllUi(true);
+        }
+        return;
+      }
+      case 'select-build': {
+        const type = el.dataset.type as BuildingType;
+        this.buildMode = this.buildMode === type ? null : type;
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'cancel-build':
+        this.buildMode = null;
+        this.renderAllUi(true);
+        return;
+      case 'repair-building':
+        this.notifyCommand(repairBuilding(this.state, el.dataset.ast!, el.dataset.bld!));
+        this.renderAllUi(true);
+        return;
+      case 'toggle-building':
+        this.notifyCommand(toggleBuildingEnabled(this.state, el.dataset.ast!, el.dataset.bld!));
+        this.renderAllUi(true);
+        return;
+      case 'demolish-building':
+        this.notifyCommand(demolishBuilding(this.state, el.dataset.ast!, el.dataset.bld!));
+        this.selectedTile = null;
+        this.renderAllUi(true);
+        return;
+      case 'queue-missile':
+        this.notifyCommand(queueMissile(this.state, el.dataset.id!, el.dataset.warhead as WarheadType));
+        this.renderAllUi(true);
+        return;
+      case 'queue-ship':
+        this.notifyCommand(queueShip(this.state, el.dataset.id!, el.dataset.ship as ShipClass));
+        this.renderAllUi(true);
+        return;
+      case 'start-missile-target': {
+        const fromId = el.dataset.id!;
+        const from = this.state.asteroids.find((a) => a.id === fromId);
+        if (!from) return;
+        const firstAvailable = (['nuclear', 'cluster', 'emp', 'standard'] as WarheadType[]).find(
+          (w) => from.missiles[w] > 0
+        );
+        if (!firstAvailable) {
+          this.pushToast('No Missiles Ready', 'Fabricate warheads inside a Missile Silo first.', 'warning');
+          return;
+        }
+        this.activeTab = 'sector';
+        this.targetMode = {
+          kind: 'missile',
+          fromAsteroidId: fromId,
+          warhead: firstAvailable,
+          label: `Tap target asteroid to fire ${WARHEADS[firstAvailable].short} from ${from.name}`,
+        };
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'set-target-warhead': {
+        if (this.targetMode?.kind === 'missile') {
+          const wh = el.dataset.warhead as WarheadType;
+          this.targetMode.warhead = wh;
+          const from = this.state.asteroids.find((a) => a.id === this.targetMode!.fromAsteroidId);
+          this.targetMode.label = `Tap target asteroid to fire ${WARHEADS[wh].short} from ${from?.name ?? 'Colony'}`;
+          this.renderTargetBanner();
+        }
+        return;
+      }
+      case 'start-fleet-target': {
+        const fromId = el.dataset.id!;
+        const mission = el.dataset.mission as 'scout' | 'colonize' | 'attack' | 'reinforce';
+        const from = this.state.asteroids.find((a) => a.id === fromId);
+        if (!from) return;
+        this.activeTab = 'sector';
+        this.targetMode = {
+          kind: 'fleet',
+          fromAsteroidId: fromId,
+          mission,
+          label: `Tap destination asteroid for ${mission.toUpperCase()} mission from ${from.name}`,
+        };
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'start-thruster-target': {
+        const fromId = el.dataset.id!;
+        const from = this.state.asteroids.find((a) => a.id === fromId);
+        if (!from) return;
+        this.activeTab = 'sector';
+        this.targetMode = {
+          kind: 'thruster',
+          fromAsteroidId: fromId,
+          label: `Tap anywhere on Sector Map to steer ${from.name} (ram an enemy rock for impact!)`,
+        };
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'stop-thruster':
+        this.notifyCommand(clearAsteroidThruster(this.state, el.dataset.id!));
+        this.renderAllUi(true);
+        return;
+      case 'cancel-target':
+        this.targetMode = null;
+        this.renderAllUi(true);
+        return;
+      case 'quick-scout': {
+        const targetId = el.dataset.id!;
+        const origin = getFactionColonies(this.state, 'player').find((c) => c.stationedShips.scout > 0);
+        if (!origin) {
+          this.pushToast('No Scouts Available', 'Build a Scout Probe in an Orbital Shipyard.', 'warning');
+          return;
+        }
+        this.notifyCommand(dispatchFleet(this.state, origin.id, targetId, 'scout', { scout: 1 }));
+        this.renderAllUi(true);
+        return;
+      }
+      case 'quick-colonize': {
+        const targetId = el.dataset.id!;
+        const origin = getFactionColonies(this.state, 'player').find((c) => c.stationedShips.colony_ship > 0);
+        if (!origin) {
+          this.pushToast('No Colony Transport', 'Build a Colony Transport in an Orbital Shipyard.', 'warning');
+          return;
+        }
+        this.notifyCommand(
+          dispatchFleet(this.state, origin.id, targetId, 'colonize', {
+            colony_ship: 1,
+            interceptor: Math.min(1, origin.stationedShips.interceptor),
+          })
+        );
+        this.renderAllUi(true);
+        return;
+      }
+      case 'quick-missile-menu': {
+        const targetId = el.dataset.id!;
+        const origin = getFactionColonies(this.state, 'player').find(
+          (c) => c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear > 0
+        );
+        if (!origin) {
+          this.pushToast('No Missiles Ready', 'Fabricate warheads inside a Missile Silo.', 'warning');
+          return;
+        }
+        const bestWh = (['emp', 'nuclear', 'cluster', 'standard'] as WarheadType[]).find(
+          (w) => origin.missiles[w] > 0
+        )!;
+        this.notifyCommand(launchMissile(this.state, origin.id, targetId, bestWh, 'player'));
+        this.renderAllUi(true);
+        return;
+      }
+      case 'quick-attack': {
+        const targetId = el.dataset.id!;
+        const origin = getFactionColonies(this.state, 'player')
+          .filter((c) => c.stationedShips.interceptor + c.stationedShips.frigate > 0)
+          .sort(
+            (a, b) =>
+              b.stationedShips.interceptor +
+              b.stationedShips.frigate * 3 -
+              (a.stationedShips.interceptor + a.stationedShips.frigate * 3)
+          )[0];
+        if (!origin) {
+          this.pushToast('No Strike Fleet', 'Build Interceptors or Frigates in a Shipyard.', 'warning');
+          return;
+        }
+        this.notifyCommand(
+          dispatchFleet(this.state, origin.id, targetId, 'attack', {
+            interceptor: origin.stationedShips.interceptor,
+            frigate: origin.stationedShips.frigate,
+          })
+        );
+        this.renderAllUi(true);
+        return;
+      }
+      case 'open-espionage-target':
+        this.spyTargetAsteroidId = el.dataset.id ?? null;
+        this.activeTab = 'diplomacy';
+        this.renderAllUi(true);
+        return;
+      case 'sell-ore':
+        this.notifyCommand(sellOre(this.state, el.dataset.ore as OreType, Number(el.dataset.amt)));
+        this.renderAllUi(true);
+        return;
+      case 'sell-all-surplus':
+        this.notifyCommand(sellAllOres(this.state, 12));
+        this.renderAllUi(true);
+        return;
+      case 'summon-convoy':
+        this.notifyCommand(summonEmergencyConvoy(this.state));
+        this.renderAllUi(true);
+        return;
+      case 'buy-blueprint':
+        this.notifyCommand(buyBlueprint(this.state, el.dataset.bp as BlueprintId));
+        this.renderAllUi(true);
+        return;
+      case 'hire-advisor':
+        this.notifyCommand(hireAdvisor(this.state, el.dataset.adv as AdvisorId));
+        this.renderAllUi(true);
+        return;
+      case 'dismiss-advisor':
+        this.notifyCommand(dismissAdvisor(this.state, el.dataset.adv as AdvisorId));
+        this.renderAllUi(true);
+        return;
+      case 'diplo-act':
+        this.notifyCommand(
+          diplomacyAction(
+            this.state,
+            el.dataset.faction as FactionId,
+            el.dataset.act as 'gift' | 'trade' | 'non_aggression' | 'alliance' | 'peace' | 'declare_war' | 'demand_tribute'
+          )
+        );
+        this.renderAllUi(true);
+        return;
+      case 'respond-diplo':
+        this.notifyCommand(respondDiplomaticMessage(this.state, el.dataset.msg!, el.dataset.accept === 'true'));
+        this.renderAllUi(true);
+        return;
+      case 'run-espionage': {
+        const select = this.root.querySelector('#spy-target-select') as HTMLSelectElement | null;
+        const targetId = select?.value ?? this.spyTargetAsteroidId;
+        if (!targetId) return;
+        this.notifyCommand(executeEspionage(this.state, targetId, el.dataset.op as EspionageOpType));
+        this.renderAllUi(true);
+        return;
+      }
+      case 'toggle-setting': {
+        const key = el.dataset.key as keyof GameState['settings'];
+        this.state.settings[key] = !this.state.settings[key];
+        soundEngine.play('click');
+        this.renderOverlay(true);
+        return;
+      }
+      case 'save-slot': {
+        const res = saveGameToSlot(this.state, el.dataset.slot!);
+        this.pushToast('Game Saved', res.message, res.ok ? 'success' : 'warning');
+        if (res.ok) soundEngine.play('complete');
+        this.renderModals();
+        return;
+      }
+      case 'load-slot':
+        this.loadSlot(el.dataset.slot!);
+        return;
+      case 'delete-slot':
+        deleteSaveSlot(el.dataset.slot!);
+        this.pushToast('Slot Cleared', 'Save slot removed.', 'info');
+        this.renderModals();
+        return;
+      case 'export-save-file':
+        triggerSaveDownload(this.state);
+        this.pushToast('Save Exported', 'Downloaded portable .json save file.', 'success');
+        soundEngine.play('complete');
+        return;
+      case 'continue-sandbox':
+        this.state.outcome = { status: 'playing' };
+        this.state.speed = 1;
+        this.renderAllUi(true);
+        return;
+    }
+  }
+
+  private startNewCampaign(): void {
+    this.state = createNewGame({
+      difficulty: this.newDifficulty,
+      sectorSize: this.newSectorSize,
+    });
+    const home = getFactionColonies(this.state, 'player')[0] ?? this.state.asteroids[0];
+    this.selectedAsteroidId = home.id;
+    this.colonyAsteroidId = home.id;
+    this.activeTab = 'sector';
+    this.buildMode = null;
+    this.targetMode = null;
+    this.resetSectorCamera();
+    saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
+    soundEngine.play('complete');
+    this.pushToast(
+      `Sector ${this.state.sectorName}`,
+      `Tap ${home.name} → SURFACE VIEW to build mines, or dispatch Scouts to explore!`,
+      'info'
+    );
+    this.renderAllUi(true);
+  }
+
+  private loadSlot(slotKey: string): void {
+    const res = loadGameFromSlot(slotKey);
+    if (!res.ok || !res.state) {
+      this.pushToast('Load Failed', res.message, 'danger');
+      return;
+    }
+    this.activateLoadedState(res.state, res.message);
+  }
+
+  private handleImportFileSelected(): void {
+    const file = this.fileInput.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const text = String(reader.result ?? '');
+      const res = importSaveFromJson(text);
+      if (!res.ok || !res.state) {
+        this.pushToast('Import Failed', res.message, 'danger');
+        return;
+      }
+      this.activateLoadedState(res.state, res.message);
+    };
+    reader.readAsText(file);
+  }
+
+  private activateLoadedState(loaded: GameState, msg: string): void {
+    this.state = loaded;
+    const home = getFactionColonies(loaded, 'player')[0] ?? loaded.asteroids[0];
+    this.selectedAsteroidId = home?.id ?? null;
+    this.colonyAsteroidId = home?.id ?? null;
+    this.activeTab = 'sector';
+    this.showSavesModal = false;
+    this.buildMode = null;
+    this.targetMode = null;
+    this.resetSectorCamera();
+    soundEngine.play('complete');
+    this.pushToast('Campaign Resumed', msg, 'success');
+    this.renderAllUi(true);
+  }
+
+  private openTab(tab: ActiveTab): void {
+    this.activeTab = tab;
+    if (tab !== 'sector') {
+      this.targetMode = null;
+    }
+    soundEngine.play('click');
+    this.renderAllUi(true);
+  }
+
+  private openColonyView(): void {
+    if (!this.state) return;
+    const selected = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId);
+    if (selected && (selected.owner === 'player' || selected.intelTimer > 0)) {
+      this.colonyAsteroidId = selected.id;
+    } else if (!this.colonyAsteroidId || !this.state.asteroids.some((a) => a.id === this.colonyAsteroidId && a.owner === 'player')) {
+      const home = getFactionColonies(this.state, 'player')[0];
+      if (!home) return;
+      this.colonyAsteroidId = home.id;
+    }
+    this.activeTab = 'colony';
+    this.targetMode = null;
+    this.resetColonyCamera();
+    soundEngine.play('click');
+    this.renderAllUi(true);
+  }
+
+  private setSpeed(speed: GameSpeed): void {
+    if (!this.state) return;
+    this.state.speed = speed;
+    soundEngine.play('click');
+    this.renderTopBar();
+  }
+
+  private getActiveColony(): Asteroid | null {
+    if (!this.state) return null;
+    return (
+      this.state.asteroids.find((a) => a.id === this.colonyAsteroidId) ??
+      getFactionColonies(this.state, 'player')[0] ??
+      null
+    );
+  }
+
+  private applyZoom(factor: number): void {
+    if (this.activeTab === 'sector') {
+      this.sectorCam.zoom = Math.max(0.32, Math.min(2.2, this.sectorCam.zoom * factor));
+    } else if (this.activeTab === 'colony') {
+      this.colonyCam.zoom = Math.max(0.55, Math.min(2.1, this.colonyCam.zoom * factor));
+    }
+  }
+
+  private resetCamera(): void {
+    if (this.activeTab === 'sector') this.resetSectorCamera();
+    else this.resetColonyCamera();
+  }
+
+  private resetSectorCamera(): void {
+    if (!this.state || !this.canvas) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const fitX = (rect.width - 40) / this.state.sectorWidth;
+    const fitY = (rect.height - 40) / this.state.sectorHeight;
+    const home = getFactionColonies(this.state, 'player')[0];
+    if (window.innerWidth < 860 && home) {
+      // On iPhone, frame around home colony nicely so asteroids are easy to tap
+      this.sectorCam = {
+        x: Math.max(260, Math.min(this.state.sectorWidth - 260, home.x + 140)),
+        y: Math.max(220, Math.min(this.state.sectorHeight - 220, home.y)),
+        zoom: 0.65,
+      };
+    } else {
+      this.sectorCam = {
+        x: this.state.sectorWidth / 2,
+        y: this.state.sectorHeight / 2,
+        zoom: Math.max(0.42, Math.min(1.0, Math.min(fitX, fitY))),
+      };
+    }
+  }
+
+  private resetColonyCamera(): void {
+    const ast = this.getActiveColony();
+    if (!ast || !this.canvas) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const idealW = ast.gridSize * 76 + 48;
+    const idealH = ast.gridSize * 44 + 90;
+    const fit = Math.min(rect.width / idealW, rect.height / idealH);
+    this.colonyCam = {
+      offsetX: 0,
+      offsetY: 0,
+      zoom: Math.max(0.58, Math.min(1.35, fit)),
+    };
+  }
+
+  private clampSectorCam(): void {
+    if (!this.state) return;
+    this.sectorCam.x = Math.max(-100, Math.min(this.state.sectorWidth + 100, this.sectorCam.x));
+    this.sectorCam.y = Math.max(-100, Math.min(this.state.sectorHeight + 100, this.sectorCam.y));
+  }
+
+  private notifyCommand(res: CommandResult): void {
+    if (res.sound) soundEngine.play(res.sound);
+    this.pushToast(res.ok ? 'Order Confirmed' : 'Command Rejected', res.message, res.ok ? 'success' : 'warning');
+  }
+
+  private pushToast(
+    title: string,
+    detail: string,
+    severity: 'info' | 'success' | 'warning' | 'danger'
+  ): void {
+    this.toasts.unshift({
+      id: this.nextToastId++,
+      title,
+      detail,
+      severity,
+      expiresAt: performance.now() + 4200,
+    });
+    if (this.toasts.length > 3) this.toasts.length = 3;
+    this.renderToasts();
+  }
+
+  private loop = (nowMs: number): void => {
+    const dt = Math.min(0.1, (nowMs - this.lastFrameMs) / 1000);
+    this.lastFrameMs = nowMs;
+
+    // Keyboard pan
+    if (this.state && (this.activeTab === 'sector' || this.activeTab === 'colony')) {
+      const panSpeed = 380 * dt;
+      let kx = 0;
+      let ky = 0;
+      if (this.keysDown.has('w') || this.keysDown.has('arrowup')) ky -= 1;
+      if (this.keysDown.has('s') || this.keysDown.has('arrowdown')) ky += 1;
+      if (this.keysDown.has('a') || this.keysDown.has('arrowleft')) kx -= 1;
+      if (this.keysDown.has('d') || this.keysDown.has('arrowright')) kx += 1;
+      if (kx !== 0 || ky !== 0) {
+        if (this.activeTab === 'sector') {
+          this.sectorCam.x += (kx * panSpeed) / this.sectorCam.zoom;
+          this.sectorCam.y += (ky * panSpeed) / this.sectorCam.zoom;
+          this.clampSectorCam();
+        } else {
+          this.colonyCam.offsetX -= kx * panSpeed;
+          this.colonyCam.offsetY -= ky * panSpeed;
+        }
+      }
+    }
+
+    if (this.state) {
+      const prevAlertsTop = this.state.alerts[0]?.id;
+      const tickRes = tickGame(this.state, dt);
+
+      for (const cue of tickRes.sounds) {
+        soundEngine.play(cue);
+      }
+      if (this.state.alerts[0] && this.state.alerts[0].id !== prevAlertsTop) {
+        const top = this.state.alerts[0];
+        this.pushToast(top.title, top.detail, top.severity);
+      }
+      if (tickRes.autosaveDue) {
+        saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
+      }
+
+      // Render active Canvas
+      this.drawCanvas(nowMs / 1000);
+
+      // Throttled HUD refresh (~4Hz)
+      if (nowMs - this.lastHudRefreshMs >= 260) {
+        this.lastHudRefreshMs = nowMs;
+        this.renderTopBar();
+        this.renderStageControls();
+        this.renderSidePanel();
+        this.renderMobileDrawer();
+        this.renderMobileBottomNav();
+        this.renderOverlay(false);
+        this.renderOutcomeIfNeeded();
+      }
+    }
+
+    // Expire toasts
+    if (this.toasts.some((t) => nowMs >= t.expiresAt)) {
+      this.toasts = this.toasts.filter((t) => nowMs < t.expiresAt);
+      this.renderToasts();
+    }
+
+    this.rafId = requestAnimationFrame(this.loop);
+  };
+
+  private drawCanvas(nowSec: number): void {
+    if (!this.canvas || !this.ctx || !this.state) return;
+    this.resizeCanvas();
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const width = this.canvas.width / dpr;
+    const height = this.canvas.height / dpr;
+
+    this.ctx.save();
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    if (this.activeTab === 'colony') {
+      const ast = this.getActiveColony();
+      if (ast) {
+        renderColonySurface(
+          this.ctx,
+          width,
+          height,
+          this.state,
+          ast,
+          this.colonyCam,
+          this.selectedTile,
+          this.hoverTile,
+          this.buildMode,
+          nowSec
+        );
+      }
+    } else {
+      renderSectorMap(
+        this.ctx,
+        width,
+        height,
+        this.state,
+        this.sectorCam,
+        this.selectedAsteroidId,
+        this.targetMode,
+        nowSec
+      );
+    }
+
+    this.ctx.restore();
+  }
+
+  private renderAllUi(forceOverlay = false): void {
+    this.renderTopBar();
+    this.renderStageControls();
+    this.renderTargetBanner();
+    this.renderSidePanel();
+    this.renderMobileDrawer();
+    this.renderMobileBottomNav();
+    this.renderOverlay(forceOverlay);
+    this.renderModals();
+    this.renderToasts();
+  }
+
+  private renderTopBar(): void {
+    const el = this.root.querySelector('#top-bar') as HTMLElement | null;
+    if (!el) return;
+    if (!this.state) {
+      el.innerHTML = '';
+      return;
+    }
+
+    const s = this.state;
+    const net = getPlayerNetIncomePerDay(s);
+    const unreadDiplo = s.diplomaticInbox.filter((m) => !m.resolved).length;
+    const convoyDocked = s.market.convoyDockedTimer > 0;
+    const muted = soundEngine.isMuted();
+
+    el.innerHTML = `
+      <div class="brand-block">
+        <span class="brand-title">FREE ALLEGIANCE</span>
+        <div class="desktop-nav">
+          <button class="btn nav-tab ${this.activeTab === 'sector' ? 'btn-active' : ''}" data-action="open-tab" data-tab="sector">SECTOR</button>
+          <button class="btn nav-tab ${this.activeTab === 'colony' ? 'btn-active' : ''}" data-action="open-tab" data-tab="colony">COLONY</button>
+          <button class="btn nav-tab ${this.activeTab === 'tetracorp' ? 'btn-active' : ''}" data-action="open-tab" data-tab="tetracorp">
+            TETRACORP ${convoyDocked ? '<span class="badge-dot badge-green">!</span>' : ''}
+          </button>
+          <button class="btn nav-tab ${this.activeTab === 'diplomacy' ? 'btn-active' : ''}" data-action="open-tab" data-tab="diplomacy">
+            DIPLOMACY ${unreadDiplo > 0 ? `<span class="badge-dot">${unreadDiplo}</span>` : ''}
+          </button>
+          <button class="btn nav-tab ${this.activeTab === 'fleets' ? 'btn-active' : ''}" data-action="open-tab" data-tab="fleets">FLEETS</button>
+          <button class="btn nav-tab ${this.activeTab === 'log' ? 'btn-active' : ''}" data-action="open-tab" data-tab="log">LOG</button>
+        </div>
+      </div>
+
+      <div class="telemetry-group">
+        <div class="stat-pill inset-box" title="Credits and daily net income">
+          <span class="stat-val amber">${Math.round(s.factions.player.credits).toLocaleString()}</span>
+          <span class="stat-label">${net >= 0 ? '+' : ''}${net}/d</span>
+        </div>
+
+        <div class="stat-pill inset-box">
+          <span class="stat-label">DAY</span>
+          <span class="stat-val">${s.stardateDay}</span>
+        </div>
+
+        <div class="speed-cluster">
+          <button class="btn speed-btn ${s.speed === 0 ? 'btn-active' : ''}" data-action="set-speed" data-speed="0" aria-label="Pause">⏸</button>
+          <button class="btn speed-btn ${s.speed === 1 ? 'btn-active' : ''}" data-action="set-speed" data-speed="1">1×</button>
+          <button class="btn speed-btn ${s.speed === 2 ? 'btn-active' : ''}" data-action="set-speed" data-speed="2">2×</button>
+          <button class="btn speed-btn ${s.speed === 4 ? 'btn-active' : ''}" data-action="set-speed" data-speed="4">4×</button>
+        </div>
+
+        <button class="btn speed-btn" data-action="toggle-mute" aria-label="Toggle Audio">${muted ? '🔇' : '🔊'}</button>
+        <button class="btn speed-btn btn-primary" data-action="open-saves" aria-label="Save or Load">SAVE</button>
+        <button class="btn speed-btn desktop-only" data-action="open-help" aria-label="Manual">?</button>
+      </div>
+    `;
+  }
+
+  private renderStageControls(): void {
+    const el = this.root.querySelector('#stage-top-left') as HTMLElement | null;
+    if (!el || !this.state) return;
+
+    const colonies = getFactionColonies(this.state, 'player');
+    const convoyDocked = this.state.market.convoyDockedTimer > 0;
+    const activeCol = this.getActiveColony();
+
+    if (this.activeTab === 'colony' && activeCol) {
+      el.innerHTML = `
+        <button class="btn btn-sm" data-action="open-tab" data-tab="sector">← SECTOR</button>
+        ${colonies.length > 1 ? `<button class="btn btn-sm btn-primary" data-action="cycle-colony">NEXT COLONY (${colonies.length})</button>` : ''}
+        <div class="stat-pill steel-panel">
+          <span class="stat-val amber">${escapeHtml(activeCol.name)}</span>
+          <span class="stat-label ${activeCol.powerProduced < activeCol.powerConsumed ? 'text-red' : 'text-cyan'}">${activeCol.powerProduced}/${activeCol.powerConsumed}MW</span>
+        </div>
+      `;
+    } else {
+      el.innerHTML = `
+        <div class="stat-pill steel-panel">
+          <span class="stat-val">${escapeHtml(this.state.sectorName)}</span>
+          <span class="stat-label">${colonies.length} COL</span>
+        </div>
+        ${
+          convoyDocked
+            ? `<button class="btn btn-sm btn-green" data-action="open-tab" data-tab="tetracorp">CONVOY DOCKED (${Math.ceil(this.state.market.convoyDockedTimer)}s)</button>`
+            : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${Math.ceil(this.state.market.convoyTimer)}s</span></div>`
+        }
+      `;
+    }
+  }
+
+  private renderTargetBanner(): void {
+    const el = this.root.querySelector('#target-banner-root') as HTMLElement | null;
+    if (!el) return;
+    if (!this.targetMode || !this.state) {
+      el.innerHTML = '';
+      return;
+    }
+
+    let warheadPicker = '';
+    if (this.targetMode.kind === 'missile' && this.targetMode.fromAsteroidId) {
+      const from = this.state.asteroids.find((a) => a.id === this.targetMode!.fromAsteroidId);
+      if (from) {
+        warheadPicker = (['standard', 'emp', 'cluster', 'nuclear'] as WarheadType[])
+          .filter((w) => from.missiles[w] > 0)
+          .map(
+            (w) =>
+              `<button class="btn btn-sm ${this.targetMode?.warhead === w ? 'btn-active' : ''}" data-action="set-target-warhead" data-warhead="${w}">${WARHEADS[w].short}(${from.missiles[w]})</button>`
+          )
+          .join('');
+      }
+    }
+
+    el.innerHTML = `
+      <div class="target-banner">
+        <span>${escapeHtml(this.targetMode.label)}</span>
+        ${warheadPicker}
+        <button class="btn btn-sm btn-danger" data-action="cancel-target">CANCEL</button>
+      </div>
+    `;
+  }
+
+  private renderSidePanel(): void {
+    const el = this.root.querySelector('#side-panel') as HTMLElement | null;
+    if (!el || !this.state) return;
+
+    if (this.activeTab === 'colony') {
+      const ast = this.getActiveColony();
+      if (!ast) return;
+      const selBld = this.getSelectedBuilding(ast);
+      el.innerHTML = renderColonySidebar(this.state, ast, this.buildMode, selBld);
+    } else {
+      const ast = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
+      const colonies = getFactionColonies(this.state, 'player');
+      el.innerHTML = `
+        ${renderAsteroidInspector(this.state, ast, false)}
+        <div class="panel-section inset-box">
+          <div class="section-header">
+            <span class="section-title">Your Colonies (${colonies.length})</span>
+          </div>
+          <div class="col">
+            ${colonies
+              .map(
+                (c) => `<div class="row-between">
+                  <button class="btn btn-sm" style="flex:1;justify-content:space-between;" data-action="focus-asteroid" data-id="${c.id}">
+                    <span>${escapeHtml(c.name)}</span>
+                    <span class="${c.powerProduced < c.powerConsumed ? 'text-red' : 'text-cyan'}">${c.powerProduced}/${c.powerConsumed}MW</span>
+                  </button>
+                  <button class="btn btn-sm btn-primary" data-action="enter-colony" data-id="${c.id}">BUILD</button>
+                </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  private renderMobileDrawer(): void {
+    const el = this.root.querySelector('#mobile-drawer') as HTMLElement | null;
+    if (!el) return;
+    if (!this.state || (this.activeTab !== 'sector' && this.activeTab !== 'colony')) {
+      el.innerHTML = '';
+      el.style.display = 'none';
+      return;
+    }
+    el.style.display = '';
+
+    if (this.activeTab === 'colony') {
+      const ast = this.getActiveColony();
+      if (!ast) {
+        el.innerHTML = '';
+        return;
+      }
+      const isPlayer = ast.owner === 'player';
+      const selBld = this.getSelectedBuilding(ast);
+      const faction = this.state.factions.player;
+
+      const buildStrip = isPlayer
+        ? `<div class="mobile-build-strip">
+            ${BUILDING_ORDER.map((type) => {
+              const def = BUILDINGS[type];
+              const locked = Boolean(def.requiresBlueprint && !faction.blueprints.includes(def.requiresBlueprint));
+              return `<button class="mobile-build-chip ${this.buildMode === type ? 'selected' : ''}" data-action="select-build" data-type="${type}" ${locked ? 'disabled' : ''}>
+                <strong style="color:${def.color}">${def.short}</strong>
+                <span style="font-size:10px;color:${locked ? '#64748b' : '#f0a830'}">${locked ? 'LOCKED' : `${def.costCredits}Cr`}</span>
+              </button>`;
+            }).join('')}
+          </div>`
+        : '';
+
+      const headInfo = this.buildMode
+        ? `<span class="mono text-amber" style="font-size:12px;">BUILD: ${BUILDINGS[this.buildMode].name} — TAP TILE</span>`
+        : `<span class="mono" style="font-size:12px;">${escapeHtml(ast.name)} • POP ${Math.floor(ast.population)}/${ast.maxPopulation} • SHD ${Math.round(ast.shieldCurrent)}/${ast.shieldMax}</span>`;
+
+      el.innerHTML = `
+        ${buildStrip}
+        <div class="mobile-drawer-head">
+          ${headInfo}
+          <div class="row" style="gap:4px;">
+            ${this.buildMode ? `<button class="btn btn-sm btn-danger" data-action="cancel-build">CANCEL</button>` : ''}
+            ${selBld ? `<button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'HIDE' : 'INFO'}</button>` : ''}
+          </div>
+        </div>
+        ${selBld && this.mobileDrawerExpanded ? `<div class="mobile-drawer-body">${renderSelectedBuildingCard(this.state, ast, selBld)}</div>` : ''}
+      `;
+      return;
+    }
+
+    // Sector Map mobile drawer: only show when an asteroid is selected
+    const ast = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
+    if (!ast) {
+      el.innerHTML = '';
+      return;
+    }
+    el.innerHTML = `
+      <div class="mobile-drawer-head">
+        <span class="mono text-amber" style="font-size:13px;">${escapeHtml(ast.name)}</span>
+        <div class="row" style="gap:4px;">
+          <button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'MIN' : 'EXPAND'}</button>
+          <button class="btn btn-sm" data-action="dismiss-selection">✕</button>
+        </div>
+      </div>
+      ${this.mobileDrawerExpanded ? `<div class="mobile-drawer-body">${renderAsteroidInspector(this.state, ast, true)}</div>` : ''}
+    `;
+  }
+
+  private renderMobileBottomNav(): void {
+    const el = this.root.querySelector('#mobile-bottom-nav') as HTMLElement | null;
+    if (!el || !this.state) return;
+
+    const unreadDiplo = this.state.diplomaticInbox.filter((m) => !m.resolved).length;
+    const convoyDocked = this.state.market.convoyDockedTimer > 0;
+
+    const tabs: { id: ActiveTab; icon: string; label: string; badge?: string; green?: boolean }[] = [
+      { id: 'sector', icon: '✦', label: 'SECTOR' },
+      { id: 'colony', icon: '⬡', label: 'COLONY' },
+      { id: 'tetracorp', icon: '◈', label: 'TRADE', badge: convoyDocked ? '!' : undefined, green: true },
+      { id: 'diplomacy', icon: '⚑', label: 'DIPLO', badge: unreadDiplo > 0 ? String(unreadDiplo) : undefined },
+      { id: 'fleets', icon: '▲', label: 'FLEET' },
+      { id: 'log', icon: '≡', label: 'LOG' },
+    ];
+
+    el.innerHTML = tabs
+      .map(
+        (t) => `<button class="mobile-tab ${this.activeTab === t.id ? 'active' : ''}" data-action="open-tab" data-tab="${t.id}">
+          <span class="mobile-tab-icon">${t.icon}</span>
+          <span>${t.label}</span>
+          ${t.badge ? `<span class="badge-dot ${t.green ? 'badge-green' : ''}">${t.badge}</span>` : ''}
+        </button>`
+      )
+      .join('');
+  }
+
+  private renderOverlay(force: boolean): void {
+    const el = this.root.querySelector('#overlay-root') as HTMLElement | null;
+    if (!el) return;
+    if (!this.state || this.activeTab === 'sector' || this.activeTab === 'colony') {
+      if (this.lastOverlaySignature !== '') {
+        el.innerHTML = '';
+        this.lastOverlaySignature = '';
+      }
+      return;
+    }
+
+    // Avoid tearing down scrollable overlays unnecessarily unless values changed
+    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${this.state.fleets.length}:${this.state.missiles.length}:${this.state.alerts[0]?.id ?? ''}`;
+    if (!force && sig === this.lastOverlaySignature) return;
+    this.lastOverlaySignature = sig;
+
+    const scrollTop = el.querySelector('.overlay-body')?.scrollTop ?? 0;
+
+    if (this.activeTab === 'tetracorp') {
+      el.innerHTML = renderTetraCorpOverlay(this.state);
+    } else if (this.activeTab === 'diplomacy') {
+      el.innerHTML = renderDiplomacyOverlay(this.state, this.spyTargetAsteroidId);
+    } else if (this.activeTab === 'fleets') {
+      el.innerHTML = renderFleetsOverlay(this.state);
+    } else if (this.activeTab === 'log') {
+      el.innerHTML = renderLogAndSettingsOverlay(this.state);
+    }
+
+    const body = el.querySelector('.overlay-body');
+    if (body && scrollTop > 0) {
+      body.scrollTop = scrollTop;
+    }
+  }
+
+  private renderOutcomeIfNeeded(): void {
+    if (!this.state) return;
+    if (this.state.outcome.status !== 'playing') {
+      this.renderModals();
+    }
+  }
+
+  private renderModals(): void {
+    const el = this.root.querySelector('#modal-root') as HTMLElement | null;
+    if (!el) return;
+
+    let html = '';
+    if (!this.state) {
+      html += renderTitleScreen({
+        difficulty: this.newDifficulty,
+        sectorSize: this.newSectorSize,
+      });
+    } else if (this.state.outcome.status !== 'playing') {
+      html += renderOutcomeOverlay(this.state);
+    }
+
+    if (this.showSavesModal) {
+      html += renderSaveLoadOverlay(this.state);
+    }
+    if (this.showHelpModal) {
+      html += renderHelpOverlay();
+    }
+    el.innerHTML = html;
+  }
+
+  private renderToasts(): void {
+    const el = this.root.querySelector('#toast-stack') as HTMLElement | null;
+    if (!el) return;
+    el.innerHTML = this.toasts
+      .map(
+        (t) => `<div class="toast-item ${t.severity}">
+          <div class="toast-title">${escapeHtml(t.title)}</div>
+          <div class="toast-detail">${escapeHtml(t.detail)}</div>
+        </div>`
+      )
+      .join('');
+  }
+
+  private getSelectedBuilding(ast: Asteroid) {
+    if (!this.selectedTile) return null;
+    const tile = ast.tiles[this.selectedTile.y * ast.gridSize + this.selectedTile.x];
+    if (!tile || !tile.buildingId) return null;
+    return ast.buildings.find((b) => b.id === tile.buildingId) ?? null;
+  }
+
+  public destroy(): void {
+    cancelAnimationFrame(this.rafId);
+  }
+}
