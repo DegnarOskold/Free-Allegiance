@@ -183,11 +183,43 @@ export interface VisualEffect {
   duration: number;
 }
 
+export type DiplomaticActionType =
+  | 'gift'
+  | 'trade'
+  | 'non_aggression'
+  | 'alliance'
+  | 'peace'
+  | 'declare_war'
+  | 'demand_tribute';
+
+export interface DiplomaticFactor {
+  label: string;
+  delta: number;
+}
+
+export interface PendingDiplomaticProposal {
+  id: string;
+  targetFaction: FactionId;
+  action: DiplomaticActionType;
+  sentDay: number;
+  remainingSeconds: number;
+  totalSeconds: number;
+  offeredCredits: number;
+}
+
 export interface DiplomaticMessage {
   id: string;
   from: FactionId;
   day: number;
-  kind: 'offer_trade' | 'offer_peace' | 'demand_tribute' | 'threat' | 'war_declared' | 'greeting';
+  kind:
+    | 'offer_trade'
+    | 'offer_peace'
+    | 'demand_tribute'
+    | 'threat'
+    | 'war_declared'
+    | 'greeting'
+    | 'proposal_accepted'
+    | 'proposal_rejected';
   text: string;
   tributeAmount?: number;
   resolved: boolean;
@@ -207,6 +239,8 @@ export interface FactionState {
   relationToPlayer: number; // -100..+100
   treatyWithPlayer: TreatyType;
   treatyCooldownDays: number;
+  giftCooldownDays: number;
+  proposalCooldownDays: number;
   aiActionTimer: number;
   spyCooldown: number;
 }
@@ -274,6 +308,7 @@ export interface GameState {
   // Corporate & diplomacy
   market: TetraCorpMarket;
   diplomaticInbox: DiplomaticMessage[];
+  pendingProposals: PendingDiplomaticProposal[];
   alerts: AlertLogEntry[];
   stats: GameStats;
   settings: GameSettings;

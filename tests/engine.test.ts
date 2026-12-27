@@ -3,8 +3,8 @@ import { createNewGame } from '../src/engine/generator';
 import {
   buyBlueprint,
   demolishBuilding,
-  diplomacyAction,
   dispatchFleet,
+  evaluateDiplomaticProposal,
   executeEspionage,
   getFactionColonies,
   hireAdvisor,
@@ -12,7 +12,9 @@ import {
   placeBuilding,
   queueMissile,
   queueShip,
+  resolvePendingProposal,
   sellOre,
+  sendDiplomaticProposal,
   setAsteroidThrusterTarget,
   summonEmergencyConvoy,
 } from '../src/engine/commands';
@@ -202,12 +204,66 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     expect(enemyHpAfter).toBeLessThan(enemyHpBefore);
   });
 
-  it('handles diplomacy pacts and espionage recon ops', () => {
+  it('evaluates diplomacy factors, deliberates over time, prevents treaty spam, and refunds rejected peace escrow', () => {
     const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 909 });
     const rig = state.factions.rigellian;
-    expect(diplomacyAction(state, 'rigellian', 'trade').ok).toBe(true);
+
+    // 1. Evaluate trade pact proposal with real factors
+    const tradeEval = evaluateDiplomaticProposal(state, 'rigellian', 'trade');
+    expect(tradeEval.allowed).toBe(true);
+    expect(tradeEval.factors.length).toBeGreaterThanOrEqual(2);
+    expect(tradeEval.deliberationSeconds).toBeGreaterThan(0);
+
+    // 2. Dispatching envoy does NOT immediately ratify the treaty
+    const sendRes = sendDiplomaticProposal(state, 'rigellian', 'trade');
+    expect(sendRes.ok).toBe(true);
+    expect(rig.treatyWithPlayer).toBe('neutral');
+    expect(state.pendingProposals.length).toBe(1);
+
+    // 3. Cannot dispatch a second simultaneous proposal to the same faction
+    const dupRes = sendDiplomaticProposal(state, 'rigellian', 'non_aggression');
+    expect(dupRes.ok).toBe(false);
+
+    // 4. Resolve acceptance deterministically and verify anti-spam treaty lock
+    const prop = state.pendingProposals.pop()!;
+    const outcome = resolvePendingProposal(state, prop, 0.01);
+    expect(outcome.accepted).toBe(true);
     expect(rig.treatyWithPlayer).toBe('trade');
 
+    // Cannot re-propose Trade Pact once already active
+    rig.proposalCooldownDays = 0;
+    const reTrade = evaluateDiplomaticProposal(state, 'rigellian', 'trade');
+    expect(reTrade.allowed).toBe(false);
+
+    // Cannot spam Non-Aggression after ratifying it
+    const napSend = sendDiplomaticProposal(state, 'rigellian', 'non_aggression');
+    expect(napSend.ok).toBe(true);
+    const napProp = state.pendingProposals.pop()!;
+    resolvePendingProposal(state, napProp, 0.01);
+    expect(rig.treatyWithPlayer).toBe('non_aggression');
+    rig.proposalCooldownDays = 0;
+    expect(evaluateDiplomaticProposal(state, 'rigellian', 'non_aggression').allowed).toBe(false);
+    expect(sendDiplomaticProposal(state, 'rigellian', 'non_aggression').ok).toBe(false);
+
+    // 5. Diplomatic aid gift enforces 25-day cooldown
+    const giftRes = sendDiplomaticProposal(state, 'rigellian', 'gift');
+    expect(giftRes.ok).toBe(true);
+    resolvePendingProposal(state, state.pendingProposals.pop()!, 0.01);
+    expect(rig.giftCooldownDays).toBe(25);
+    expect(evaluateDiplomaticProposal(state, 'rigellian', 'gift').allowed).toBe(false);
+
+    // 6. Rejected peace proposal refunds escrowed reparations
+    const brak = state.factions.brak;
+    brak.treatyWithPlayer = 'war';
+    const crBeforePeace = state.factions.player.credits;
+    const peaceEval = evaluateDiplomaticProposal(state, 'brak', 'peace');
+    expect(sendDiplomaticProposal(state, 'brak', 'peace').ok).toBe(true);
+    expect(state.factions.player.credits).toBe(crBeforePeace - peaceEval.costCredits);
+    const peaceOutcome = resolvePendingProposal(state, state.pendingProposals.pop()!, 0.99);
+    expect(peaceOutcome.accepted).toBe(false);
+    expect(state.factions.player.credits).toBe(crBeforePeace);
+
+    // 7. Espionage recon op still runs cleanly
     const enemyAst = getFactionColonies(state, 'vexari')[0];
     const spyRes = executeEspionage(state, enemyAst.id, 'recon');
     expect(typeof spyRes.ok).toBe('boolean');

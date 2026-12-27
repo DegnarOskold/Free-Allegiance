@@ -311,6 +311,8 @@ export function createNewGame(options: {
       relationToPlayer: rel,
       treatyWithPlayer: rel <= -35 ? 'hostile' : 'neutral',
       treatyCooldownDays: 0,
+      giftCooldownDays: 0,
+      proposalCooldownDays: 0,
       aiActionTimer: 8 + rng() * 10,
       spyCooldown: 20 + rng() * 20,
     };
@@ -527,6 +529,7 @@ export function createNewGame(options: {
         resolved: false,
       },
     ],
+    pendingProposals: [],
     alerts: [
       {
         id: allocId('alr'),

@@ -22,6 +22,7 @@ import {
   pushAlert,
   queueMissile,
   queueShip,
+  resolvePendingProposal,
   type SoundCue,
 } from './commands';
 import { placeInitialBuilding, recomputeColonyStats } from './generator';
@@ -88,7 +89,8 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
   // 5. Fleets in flight & arrivals / combat / colonization
   updateFleets(state, dt, result.sounds);
 
-  // 6. Alien AI brains
+  // 6. Alien AI brains & diplomatic deliberations
+  updatePendingProposals(state, dt, result.sounds);
   updateAIFactions(state, dt, daysElapsed, result.sounds);
 
   // 7. Check victory & defeat conditions
@@ -427,11 +429,30 @@ function updateColonies(
       if (f.treatyCooldownDays > 0) {
         f.treatyCooldownDays = Math.max(0, f.treatyCooldownDays - daysElapsed);
       }
+      if (f.giftCooldownDays > 0) {
+        f.giftCooldownDays = Math.max(0, f.giftCooldownDays - daysElapsed);
+      }
+      if (f.proposalCooldownDays > 0) {
+        f.proposalCooldownDays = Math.max(0, f.proposalCooldownDays - daysElapsed);
+      }
     }
     state.factions.player.credits = Math.max(
       0,
       Math.round(state.factions.player.credits + netBonus * daysElapsed)
     );
+  }
+}
+
+function updatePendingProposals(state: GameState, dt: number, sounds: SoundCue[]): void {
+  if (!Array.isArray(state.pendingProposals) || state.pendingProposals.length === 0) return;
+  for (let i = state.pendingProposals.length - 1; i >= 0; i--) {
+    const prop = state.pendingProposals[i];
+    prop.remainingSeconds = Math.max(0, prop.remainingSeconds - dt);
+    if (prop.remainingSeconds <= 0) {
+      state.pendingProposals.splice(i, 1);
+      const outcome = resolvePendingProposal(state, prop);
+      sounds.push(outcome.sound);
+    }
   }
 }
 

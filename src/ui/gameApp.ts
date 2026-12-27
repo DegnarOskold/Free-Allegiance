@@ -4,7 +4,6 @@ import {
   buyBlueprint,
   clearAsteroidThruster,
   demolishBuilding,
-  diplomacyAction,
   dismissAdvisor,
   dispatchFleet,
   executeEspionage,
@@ -19,6 +18,7 @@ import {
   respondDiplomaticMessage,
   sellAllOres,
   sellOre,
+  sendDiplomaticProposal,
   setAsteroidThrusterTarget,
   summonEmergencyConvoy,
   toggleBuildingEnabled,
@@ -49,8 +49,10 @@ import {
 import {
   escapeHtml,
   renderAsteroidInspector,
+  renderAsteroidMineralsPanel,
   renderColonySidebar,
   renderDiplomacyOverlay,
+  renderDiplomaticProposalModal,
   renderFleetsOverlay,
   renderHelpOverlay,
   renderLogAndSettingsOverlay,
@@ -66,6 +68,7 @@ import type {
   BlueprintId,
   BuildingType,
   Difficulty,
+  DiplomaticActionType,
   EspionageOpType,
   FactionId,
   GameSpeed,
@@ -103,6 +106,7 @@ export class GameApp {
   private activeTab: ActiveTab = 'sector';
   private showSavesModal = false;
   private showHelpModal = false;
+  private pendingDiploModal: { factionId: FactionId; action: DiplomaticActionType } | null = null;
   private selectedAsteroidId: string | null = null;
   private colonyAsteroidId: string | null = null;
   private selectedTile: { x: number; y: number } | null = null;
@@ -111,6 +115,8 @@ export class GameApp {
   private targetMode: PendingTargetMode | null = null;
   private spyTargetAsteroidId: string | null = null;
   private mobileDrawerExpanded = true;
+  private showMobileMinerals = true;
+  private showMobileColonyOres = false;
 
   // Cameras
   private sectorCam: Camera2D = { x: 780, y: 540, zoom: 0.72 };
@@ -132,6 +138,8 @@ export class GameApp {
   private lastHudRefreshMs = 0;
   private rafId = 0;
   private lastOverlaySignature = '';
+  private lastMobileDrawerSig = '';
+  private lastSidePanelSig = '';
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -245,10 +253,11 @@ export class GameApp {
     // Desktop keyboard shortcuts
     window.addEventListener('keydown', (ev) => {
       this.keysDown.add(ev.key.toLowerCase());
-      if (!this.state || this.showSavesModal || this.showHelpModal) {
+      if (!this.state || this.showSavesModal || this.showHelpModal || this.pendingDiploModal) {
         if (ev.key === 'Escape') {
           this.showSavesModal = false;
           this.showHelpModal = false;
+          this.pendingDiploModal = null;
           this.renderModals();
         }
         return;
@@ -538,6 +547,7 @@ export class GameApp {
         }
         this.state = null;
         this.showSavesModal = false;
+        this.pendingDiploModal = null;
         this.targetMode = null;
         this.buildMode = null;
         this.renderAllUi(true);
@@ -834,14 +844,41 @@ export class GameApp {
         this.notifyCommand(dismissAdvisor(this.state, el.dataset.adv as AdvisorId));
         this.renderAllUi(true);
         return;
-      case 'diplo-act':
+      case 'toggle-mobile-minerals':
+        this.showMobileMinerals = !this.showMobileMinerals;
+        soundEngine.play('click');
+        this.renderMobileDrawer(true);
+        return;
+      case 'toggle-mobile-colony-ores':
+        this.showMobileColonyOres = !this.showMobileColonyOres;
+        if (this.showMobileColonyOres) {
+          this.mobileDrawerExpanded = true;
+        }
+        soundEngine.play('click');
+        this.renderMobileDrawer(true);
+        return;
+      case 'open-diplo-proposal':
+        this.pendingDiploModal = {
+          factionId: el.dataset.faction as FactionId,
+          action: el.dataset.act as DiplomaticActionType,
+        };
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'close-diplo-proposal':
+        this.pendingDiploModal = null;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'confirm-diplo-proposal':
         this.notifyCommand(
-          diplomacyAction(
+          sendDiplomaticProposal(
             this.state,
             el.dataset.faction as FactionId,
-            el.dataset.act as 'gift' | 'trade' | 'non_aggression' | 'alliance' | 'peace' | 'declare_war' | 'demand_tribute'
+            el.dataset.act as DiplomaticActionType
           )
         );
+        this.pendingDiploModal = null;
         this.renderAllUi(true);
         return;
       case 'respond-diplo':
@@ -1182,8 +1219,8 @@ export class GameApp {
     this.renderTopBar();
     this.renderStageControls();
     this.renderTargetBanner();
-    this.renderSidePanel();
-    this.renderMobileDrawer();
+    this.renderSidePanel(forceOverlay);
+    this.renderMobileDrawer(forceOverlay);
     this.renderMobileBottomNav();
     this.renderOverlay(forceOverlay);
     this.renderModals();
@@ -1309,20 +1346,28 @@ export class GameApp {
     `;
   }
 
-  private renderSidePanel(): void {
+  private renderSidePanel(force = false): void {
     const el = this.root.querySelector('#side-panel') as HTMLElement | null;
     if (!el || !this.state) return;
 
+    const activeAst =
+      this.activeTab === 'colony'
+        ? this.getActiveColony()
+        : this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
+    const selBld = activeAst && this.activeTab === 'colony' ? this.getSelectedBuilding(activeAst) : null;
+    const sig = `${this.activeTab}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
+    if (!force && sig === this.lastSidePanelSig) return;
+    this.lastSidePanelSig = sig;
+
+    const scrollTop = el.scrollTop;
+
     if (this.activeTab === 'colony') {
-      const ast = this.getActiveColony();
-      if (!ast) return;
-      const selBld = this.getSelectedBuilding(ast);
-      el.innerHTML = renderColonySidebar(this.state, ast, this.buildMode, selBld);
+      if (!activeAst) return;
+      el.innerHTML = renderColonySidebar(this.state, activeAst, this.buildMode, selBld);
     } else {
-      const ast = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
       const colonies = getFactionColonies(this.state, 'player');
       el.innerHTML = `
-        ${renderAsteroidInspector(this.state, ast, false)}
+        ${renderAsteroidInspector(this.state, activeAst, false)}
         <div class="panel-section inset-box">
           <div class="section-header">
             <span class="section-title">Your Colonies (${colonies.length})</span>
@@ -1343,26 +1388,42 @@ export class GameApp {
         </div>
       `;
     }
+
+    if (scrollTop > 0) el.scrollTop = scrollTop;
   }
 
-  private renderMobileDrawer(): void {
+  private renderMobileDrawer(force = false): void {
     const el = this.root.querySelector('#mobile-drawer') as HTMLElement | null;
     if (!el) return;
     if (!this.state || (this.activeTab !== 'sector' && this.activeTab !== 'colony')) {
-      el.innerHTML = '';
-      el.style.display = 'none';
+      if (this.lastMobileDrawerSig !== '') {
+        el.innerHTML = '';
+        el.style.display = 'none';
+        this.lastMobileDrawerSig = '';
+      }
       return;
     }
     el.style.display = '';
 
+    const activeAst =
+      this.activeTab === 'colony'
+        ? this.getActiveColony()
+        : this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
+    const selBld = activeAst && this.activeTab === 'colony' ? this.getSelectedBuilding(activeAst) : null;
+    const sig = `${this.activeTab}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
+
+    if (!force && sig === this.lastMobileDrawerSig) return;
+    this.lastMobileDrawerSig = sig;
+
+    const prevBodyScroll = el.querySelector('.mobile-drawer-body')?.scrollTop ?? 0;
+    const prevStripScroll = el.querySelector('.mobile-build-strip')?.scrollLeft ?? 0;
+
     if (this.activeTab === 'colony') {
-      const ast = this.getActiveColony();
-      if (!ast) {
+      if (!activeAst) {
         el.innerHTML = '';
         return;
       }
-      const isPlayer = ast.owner === 'player';
-      const selBld = this.getSelectedBuilding(ast);
+      const isPlayer = activeAst.owner === 'player';
       const faction = this.state.factions.player;
 
       const buildStrip = isPlayer
@@ -1380,38 +1441,61 @@ export class GameApp {
 
       const headInfo = this.buildMode
         ? `<span class="mono text-amber" style="font-size:12px;">BUILD: ${BUILDINGS[this.buildMode].name} — TAP TILE</span>`
-        : `<span class="mono" style="font-size:12px;">${escapeHtml(ast.name)} • POP ${Math.floor(ast.population)}/${ast.maxPopulation} • SHD ${Math.round(ast.shieldCurrent)}/${ast.shieldMax}</span>`;
+        : `<span class="mono" style="font-size:12px;">${escapeHtml(activeAst.name)} • POP ${Math.floor(activeAst.population)}/${activeAst.maxPopulation} • SHD ${Math.round(activeAst.shieldCurrent)}/${activeAst.shieldMax}</span>`;
+
+      const showBody = (selBld && this.mobileDrawerExpanded) || this.showMobileColonyOres;
 
       el.innerHTML = `
         ${buildStrip}
         <div class="mobile-drawer-head">
           ${headInfo}
-          <div class="row" style="gap:4px;">
+          <div class="row" style="gap:4px;flex-wrap:nowrap;">
             ${this.buildMode ? `<button class="btn btn-sm btn-danger" data-action="cancel-build">CANCEL</button>` : ''}
+            <button class="btn btn-sm ${this.showMobileColonyOres ? 'btn-active' : ''}" data-action="toggle-mobile-colony-ores">ORES</button>
             ${selBld ? `<button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'HIDE' : 'INFO'}</button>` : ''}
           </div>
         </div>
-        ${selBld && this.mobileDrawerExpanded ? `<div class="mobile-drawer-body">${renderSelectedBuildingCard(this.state, ast, selBld)}</div>` : ''}
+        ${
+          showBody
+            ? `<div class="mobile-drawer-body">
+                ${
+                  this.showMobileColonyOres
+                    ? `<div class="panel-section inset-box">
+                        <div class="section-header">
+                          <span class="section-title">${escapeHtml(activeAst.name)} Minerals &amp; Veins</span>
+                          <button class="btn btn-sm" data-action="toggle-mobile-colony-ores">✕</button>
+                        </div>
+                        <div class="col">${renderAsteroidMineralsPanel(activeAst)}</div>
+                      </div>`
+                    : ''
+                }
+                ${selBld && this.mobileDrawerExpanded ? renderSelectedBuildingCard(this.state, activeAst, selBld) : ''}
+              </div>`
+            : ''
+        }
       `;
-      return;
+    } else {
+      // Sector Map mobile drawer: only show when an asteroid is selected
+      if (!activeAst) {
+        el.innerHTML = '';
+        return;
+      }
+      el.innerHTML = `
+        <div class="mobile-drawer-head">
+          <span class="mono text-amber" style="font-size:13px;">${escapeHtml(activeAst.name)}</span>
+          <div class="row" style="gap:4px;">
+            <button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'MIN' : 'EXPAND'}</button>
+            <button class="btn btn-sm" data-action="dismiss-selection">✕</button>
+          </div>
+        </div>
+        ${this.mobileDrawerExpanded ? `<div class="mobile-drawer-body">${renderAsteroidInspector(this.state, activeAst, true, this.showMobileMinerals)}</div>` : ''}
+      `;
     }
 
-    // Sector Map mobile drawer: only show when an asteroid is selected
-    const ast = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
-    if (!ast) {
-      el.innerHTML = '';
-      return;
-    }
-    el.innerHTML = `
-      <div class="mobile-drawer-head">
-        <span class="mono text-amber" style="font-size:13px;">${escapeHtml(ast.name)}</span>
-        <div class="row" style="gap:4px;">
-          <button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'MIN' : 'EXPAND'}</button>
-          <button class="btn btn-sm" data-action="dismiss-selection">✕</button>
-        </div>
-      </div>
-      ${this.mobileDrawerExpanded ? `<div class="mobile-drawer-body">${renderAsteroidInspector(this.state, ast, true)}</div>` : ''}
-    `;
+    const bodyEl = el.querySelector('.mobile-drawer-body');
+    if (bodyEl && prevBodyScroll > 0) bodyEl.scrollTop = prevBodyScroll;
+    const stripEl = el.querySelector('.mobile-build-strip');
+    if (stripEl && prevStripScroll > 0) stripEl.scrollLeft = prevStripScroll;
   }
 
   private renderMobileBottomNav(): void {
@@ -1452,8 +1536,12 @@ export class GameApp {
       return;
     }
 
+    const pendingSig = this.state.pendingProposals
+      .map((p) => `${p.id}:${Math.ceil(p.remainingSeconds)}`)
+      .join(',');
+
     // Avoid tearing down scrollable overlays unnecessarily unless values changed
-    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${this.state.fleets.length}:${this.state.missiles.length}:${this.state.alerts[0]?.id ?? ''}`;
+    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${pendingSig}:${this.state.fleets.length}:${this.state.missiles.length}:${this.state.alerts[0]?.id ?? ''}`;
     if (!force && sig === this.lastOverlaySignature) return;
     this.lastOverlaySignature = sig;
 
@@ -1496,6 +1584,13 @@ export class GameApp {
       html += renderOutcomeOverlay(this.state);
     }
 
+    if (this.state && this.pendingDiploModal) {
+      html += renderDiplomaticProposalModal(
+        this.state,
+        this.pendingDiploModal.factionId,
+        this.pendingDiploModal.action
+      );
+    }
     if (this.showSavesModal) {
       html += renderSaveLoadOverlay(this.state);
     }

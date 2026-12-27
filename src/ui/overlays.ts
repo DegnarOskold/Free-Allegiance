@@ -14,6 +14,7 @@ import {
 } from '../data/catalog';
 import {
   countFactionBuildings,
+  evaluateDiplomaticProposal,
   getFactionColonies,
   getOreSellMultiplier,
 } from '../engine/commands';
@@ -32,7 +33,9 @@ import type {
   BuildingInstance,
   BuildingType,
   Difficulty,
+  DiplomaticActionType,
   EspionageOpType,
+  FactionId,
   GameState,
   SectorSize,
   ShipClass,
@@ -130,10 +133,36 @@ export function renderTitleScreen(options: {
   `;
 }
 
+export function renderAsteroidMineralsPanel(ast: Asteroid): string {
+  if (!ast.scannedByPlayer) {
+    return `<div class="text-dim mono" style="font-size:12px;">UNSCANNED — Dispatch a Scout Probe to map mineral veins &amp; deposits.</div>`;
+  }
+
+  const veinCounts: Record<string, number> = {};
+  for (const t of ast.tiles) {
+    if (t.terrain === 'vein' && t.veinOre) {
+      veinCounts[t.veinOre] = (veinCounts[t.veinOre] ?? 0) + 1;
+    }
+  }
+
+  return ORE_LIST.map((ore) => {
+    const rich = ast.oreRichness[ore];
+    const rem = Math.floor(ast.oreDeposits[ore]);
+    const pct = Math.min(100, Math.round((rich / 2) * 100));
+    const veins = veinCounts[ore] ?? 0;
+    return `<div class="ore-row">
+      <span style="color:${ORES[ore].color};font-weight:700;">${ORES[ore].short}</span>
+      <div class="ore-bar-bg"><div class="ore-bar-fill" style="width:${pct}%;background:${ORES[ore].color};"></div></div>
+      <span class="text-dim">${rem}${veins > 0 ? ` <strong style="color:${ORES[ore].color}">(${veins}v)</strong>` : ''}</span>
+    </div>`;
+  }).join('');
+}
+
 export function renderAsteroidInspector(
   state: GameState,
   ast: Asteroid | null,
-  compactMobile: boolean
+  compactMobile: boolean,
+  showMobileMinerals = true
 ): string {
   if (!ast) {
     return `<div class="panel-section inset-box">
@@ -168,18 +197,7 @@ export function renderAsteroidInspector(
   const mslTotal =
     ast.missiles.standard + ast.missiles.emp + ast.missiles.cluster + ast.missiles.nuclear;
 
-  const oreRows = ast.scannedByPlayer
-    ? ORE_LIST.map((ore) => {
-        const rich = ast.oreRichness[ore];
-        const rem = Math.floor(ast.oreDeposits[ore]);
-        const pct = Math.min(100, Math.round((rich / 2) * 100));
-        return `<div class="ore-row">
-          <span style="color:${ORES[ore].color};font-weight:700;">${ORES[ore].short}</span>
-          <div class="ore-bar-bg"><div class="ore-bar-fill" style="width:${pct}%;background:${ORES[ore].color};"></div></div>
-          <span class="text-dim">${rem}</span>
-        </div>`;
-      }).join('')
-    : `<div class="text-dim mono">UNSCANNED — Dispatch a Scout Probe to map mineral veins.</div>`;
+  const oreRows = renderAsteroidMineralsPanel(ast);
 
   return `
     <div class="panel-section inset-box">
@@ -229,7 +247,17 @@ export function renderAsteroidInspector(
         }
       </div>
 
-      ${!compactMobile ? `<div class="col" style="margin-top:2px;"><span class="text-dim mono">MINERAL VEINS</span>${oreRows}</div>` : `<details><summary class="mono text-dim" style="cursor:pointer;font-size:12px;">MINERAL VEINS & TELEMETRY</summary><div class="col" style="margin-top:6px;">${oreRows}</div></details>`}
+      ${
+        !compactMobile
+          ? `<div class="col" style="margin-top:2px;"><span class="text-dim mono">MINERAL VEINS &amp; RESERVES</span>${oreRows}</div>`
+          : `<div class="col" style="margin-top:2px;">
+              <button class="btn btn-sm w-full" style="justify-content:space-between;" data-action="toggle-mobile-minerals">
+                <span>MINERAL VEINS &amp; RESERVES</span>
+                <span>${showMobileMinerals ? '▲ HIDE' : '▼ SHOW'}</span>
+              </button>
+              ${showMobileMinerals ? `<div class="col" style="margin-top:4px;">${oreRows}</div>` : ''}
+            </div>`
+      }
     </div>
   `;
 }
@@ -292,6 +320,13 @@ export function renderColonySidebar(
           </div>`
         : ''
     }
+
+    <div class="panel-section inset-box">
+      <div class="section-header">
+        <span class="section-title">Mineral Veins &amp; Reserves</span>
+      </div>
+      <div class="col">${renderAsteroidMineralsPanel(ast)}</div>
+    </div>
   `;
 }
 
@@ -537,10 +572,34 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
     const colonies = getFactionColonies(state, fid).length;
     const relPct = Math.round(((f.relationToPlayer + 100) / 200) * 100);
     const relColor = f.relationToPlayer >= 20 ? '#4ce07a' : f.relationToPlayer <= -25 ? '#ef5350' : '#f0a830';
-    const treatyTag =
+
+    const pending = state.pendingProposals.find((p) => p.targetFaction === fid);
+    const giftEval = evaluateDiplomaticProposal(state, fid, 'gift');
+    const tradeEval = evaluateDiplomaticProposal(state, fid, 'trade');
+    const napEval = evaluateDiplomaticProposal(state, fid, 'non_aggression');
+    const allyEval = evaluateDiplomaticProposal(state, fid, 'alliance');
+    const peaceEval = evaluateDiplomaticProposal(state, fid, 'peace');
+    const tributeEval = evaluateDiplomaticProposal(state, fid, 'demand_tribute');
+
+    const pendingBanner = pending
+      ? (() => {
+          const pct = Math.min(100, Math.round(((pending.totalSeconds - pending.remainingSeconds) / Math.max(1, pending.totalSeconds)) * 100));
+          return `<div class="panel-section inset-box" style="border-color:var(--amber);">
+            <div class="row-between mono" style="font-size:11px;">
+              <span class="text-amber">ENVOY DELIBERATING: ${pending.action.replace('_', ' ').toUpperCase()}</span>
+              <span class="text-cyan">${Math.ceil(pending.remainingSeconds)}s</span>
+            </div>
+            <div class="relation-track"><div class="relation-fill" style="width:${pct}%;background:var(--amber);"></div></div>
+          </div>`;
+        })()
+      : f.proposalCooldownDays > 0
+        ? `<div class="text-dim mono" style="font-size:11px;">Council recess: ${Math.ceil(f.proposalCooldownDays)}d before new treaty talks</div>`
+        : '';
+
+    const treatyTagClass =
       f.treatyWithPlayer === 'war'
         ? 'tag-war'
-        : f.treatyWithPlayer === 'alliance' || f.treatyWithPlayer === 'trade'
+        : f.treatyWithPlayer === 'alliance' || f.treatyWithPlayer === 'trade' || f.treatyWithPlayer === 'non_aggression'
           ? 'tag-alliance'
           : '';
 
@@ -550,7 +609,7 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
         <div style="flex:1;min-width:0;">
           <div class="row-between">
             <strong style="color:${f.color};font-size:15px;">${f.name}</strong>
-            <span class="tag ${treatyTag}">${f.alive ? f.treatyWithPlayer.replace('_', ' ') : 'ELIMINATED'}</span>
+            <span class="tag ${treatyTagClass}">${f.alive ? f.treatyWithPlayer.replace('_', ' ') : 'ELIMINATED'}</span>
           </div>
           <div class="text-dim mono" style="font-size:11px;">${tpl.species} • ${colonies} ${colonies === 1 ? 'Colony' : 'Colonies'}</div>
           <div class="text-dim" style="font-size:12px;margin-top:3px;">${tpl.bio}</div>
@@ -567,23 +626,26 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
           </div>
           <div class="relation-track"><div class="relation-fill" style="width:${relPct}%;background:${relColor};"></div></div>
         </div>
+        ${pendingBanner}
         <div class="action-grid">
-          <button class="btn btn-sm" data-action="diplo-act" data-faction="${fid}" data-act="gift">GIFT (300 Cr)</button>
+          <button class="btn btn-sm" data-action="open-diplo-proposal" data-faction="${fid}" data-act="gift" ${giftEval.allowed ? '' : 'disabled'}>
+            ${f.giftCooldownDays > 0 ? `AID (${Math.ceil(f.giftCooldownDays)}d)` : 'SEND AID'}
+          </button>
           ${
             f.treatyWithPlayer === 'war'
-              ? `<button class="btn btn-sm btn-green" data-action="diplo-act" data-faction="${fid}" data-act="peace">OFFER PEACE</button>`
-              : `<button class="btn btn-sm btn-primary" data-action="diplo-act" data-faction="${fid}" data-act="trade">TRADE PACT</button>`
+              ? `<button class="btn btn-sm btn-green" data-action="open-diplo-proposal" data-faction="${fid}" data-act="peace" ${peaceEval.allowed ? '' : 'disabled'}>OFFER PEACE</button>`
+              : `<button class="btn btn-sm btn-primary" data-action="open-diplo-proposal" data-faction="${fid}" data-act="trade" ${tradeEval.allowed ? '' : 'disabled'}>${f.treatyWithPlayer === 'trade' ? 'TRADE ✓' : 'TRADE PACT'}</button>`
           }
           ${
             f.treatyWithPlayer !== 'war'
-              ? `<button class="btn btn-sm" data-action="diplo-act" data-faction="${fid}" data-act="non_aggression">NON-AGGRESS</button>
-                 <button class="btn btn-sm btn-green" data-action="diplo-act" data-faction="${fid}" data-act="alliance">ALLIANCE</button>`
+              ? `<button class="btn btn-sm" data-action="open-diplo-proposal" data-faction="${fid}" data-act="non_aggression" ${napEval.allowed ? '' : 'disabled'}>${f.treatyWithPlayer === 'non_aggression' ? 'NON-AGGR ✓' : 'NON-AGGRESS'}</button>
+                 <button class="btn btn-sm btn-green" data-action="open-diplo-proposal" data-faction="${fid}" data-act="alliance" ${allyEval.allowed ? '' : 'disabled'}>${f.treatyWithPlayer === 'alliance' ? 'ALLIED ✓' : 'ALLIANCE'}</button>`
               : ''
           }
-          <button class="btn btn-sm btn-amber" data-action="diplo-act" data-faction="${fid}" data-act="demand_tribute">DEMAND TRIBUTE</button>
+          <button class="btn btn-sm btn-amber" data-action="open-diplo-proposal" data-faction="${fid}" data-act="demand_tribute" ${tributeEval.allowed ? '' : 'disabled'}>DEMAND TRIBUTE</button>
           ${
             f.treatyWithPlayer !== 'war'
-              ? `<button class="btn btn-sm btn-danger" data-action="diplo-act" data-faction="${fid}" data-act="declare_war">DECLARE WAR</button>`
+              ? `<button class="btn btn-sm btn-danger" data-action="open-diplo-proposal" data-faction="${fid}" data-act="declare_war">DECLARE WAR</button>`
               : ''
           }
         </div>
@@ -901,3 +963,92 @@ export function renderOutcomeOverlay(state: GameState): string {
     </div>
   `;
 }
+
+export function renderDiplomaticProposalModal(
+  state: GameState,
+  factionId: FactionId,
+  action: DiplomaticActionType
+): string {
+  const f = state.factions[factionId];
+  const assessment = evaluateDiplomaticProposal(state, factionId, action);
+  const outlookColor =
+    assessment.outlookLabel === 'UNILATERAL'
+      ? 'var(--red)'
+      : assessment.chancePct >= 65
+        ? 'var(--green)'
+        : assessment.chancePct >= 40
+          ? 'var(--amber)'
+          : 'var(--red)';
+
+  const approxDays = Math.max(1, Math.round(assessment.deliberationSeconds / 4));
+  const confirmLabel =
+    action === 'declare_war'
+      ? 'DECLARE WAR'
+      : assessment.costCredits > 0
+        ? `DISPATCH ENVOY (${assessment.costCredits} Cr)`
+        : 'DISPATCH ENVOY';
+
+  return `
+    <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
+      <div class="title-card steel-panel" style="max-width:480px;max-height:86dvh;overflow-y:auto;">
+        <div class="faction-head">
+          ${getFactionPortraitSvg(factionId)}
+          <div style="flex:1;min-width:0;">
+            <div class="section-title" style="font-size:14px;color:${f.color};">${escapeHtml(assessment.title)}</div>
+            <div class="text-dim mono" style="font-size:11px;margin-top:2px;">
+              ${escapeHtml(f.name)} • Relations: ${Math.round(f.relationToPlayer)} • Treaty: ${f.treatyWithPlayer.replace('_', ' ').toUpperCase()}
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-section inset-box" style="gap:6px;">
+          <div style="font-size:13px;line-height:1.4;">${escapeHtml(assessment.summary)}</div>
+          <div class="text-green" style="font-size:12px;"><strong>EFFECT:</strong> ${escapeHtml(assessment.benefitsText)}</div>
+          <div class="text-amber" style="font-size:12px;"><strong>RISK / TERMS:</strong> ${escapeHtml(assessment.risksText)}</div>
+          <div class="row-between mono" style="font-size:12px;margin-top:2px;">
+            <span>DELIBERATION TIME: <strong class="text-cyan">${assessment.deliberationSeconds === 0 ? 'IMMEDIATE' : `~${approxDays} DAYS (${assessment.deliberationSeconds}s)`}</strong></span>
+            ${assessment.costCredits > 0 ? `<span class="text-amber">COST: ${assessment.costCredits} Cr</span>` : '<span class="text-dim">NO FEE</span>'}
+          </div>
+        </div>
+
+        ${
+          assessment.factors.length > 0
+            ? `<div class="panel-section inset-box" style="gap:5px;">
+                <div class="row-between mono" style="font-size:11px;">
+                  <span class="text-dim">COUNCIL DECISION FACTORS</span>
+                  <span style="color:${outlookColor};font-weight:700;">${assessment.outlookLabel} (${assessment.chancePct}%)</span>
+                </div>
+                <div class="relation-track">
+                  <div class="relation-fill" style="width:${assessment.chancePct}%;background:${outlookColor};"></div>
+                </div>
+                <div class="col" style="gap:3px;margin-top:4px;">
+                  ${assessment.factors
+                    .map(
+                      (fac) => `<div class="row-between mono" style="font-size:11px;">
+                        <span class="text-dim">${escapeHtml(fac.label)}</span>
+                        <span class="${fac.delta > 0 ? 'text-green' : fac.delta < 0 ? 'text-red' : 'text-dim'}">${fac.delta > 0 ? '+' : ''}${fac.delta}</span>
+                      </div>`
+                    )
+                    .join('')}
+                </div>
+              </div>`
+            : ''
+        }
+
+        ${
+          !assessment.allowed && assessment.blockReason
+            ? `<div class="tag tag-war" style="justify-content:center;padding:6px;">${escapeHtml(assessment.blockReason)}</div>`
+            : ''
+        }
+
+        <div class="row" style="margin-top:2px;">
+          <button class="btn" style="flex:1;" data-action="close-diplo-proposal">CANCEL</button>
+          <button class="btn ${action === 'declare_war' ? 'btn-danger' : 'btn-amber'}" style="flex:1.4;" data-action="confirm-diplo-proposal" data-faction="${factionId}" data-act="${action}" ${assessment.allowed ? '' : 'disabled'}>
+            ${confirmLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+

@@ -14,11 +14,14 @@ import type {
   Asteroid,
   BlueprintId,
   BuildingType,
+  DiplomaticActionType,
+  DiplomaticFactor,
   EspionageOpType,
   FactionId,
   GameState,
   OreBag,
   OreType,
+  PendingDiplomaticProposal,
   ShipClass,
   VisualEffect,
   WarheadType,
@@ -717,97 +720,586 @@ export function summonEmergencyConvoy(state: GameState): CommandResult {
   return { ok: true, message: 'TetraCorp express convoy docked!', sound: 'convoy' };
 }
 
-export function diplomacyAction(
+export interface DiplomaticProposalAssessment {
+  action: DiplomaticActionType;
+  factionId: FactionId;
+  title: string;
+  summary: string;
+  benefitsText: string;
+  risksText: string;
+  allowed: boolean;
+  blockReason?: string;
+  costCredits: number;
+  deliberationSeconds: number;
+  factors: DiplomaticFactor[];
+  score: number;
+  chancePct: number;
+  outlookLabel: 'UNILATERAL' | 'CERTAIN' | 'FAVORABLE' | 'UNCERTAIN' | 'UNLIKELY' | 'HOSTILE';
+}
+
+export function getFactionMilitaryPower(state: GameState, factionId: FactionId): number {
+  let power = 0;
+  for (const ast of getFactionColonies(state, factionId)) {
+    power += 40; // colony baseline
+    power += ast.stationedShips.scout * 5;
+    power += ast.stationedShips.interceptor * 28;
+    power += ast.stationedShips.frigate * 75;
+    power += (ast.missiles.standard + ast.missiles.emp * 1.4 + ast.missiles.cluster * 1.6 + ast.missiles.nuclear * 2.5) * 20;
+    power += ast.buildings.filter((b) => b.type === 'defense_laser' && b.buildProgress >= 1).length * 22;
+    power += ast.shieldMax * 0.25;
+  }
+  for (const flt of state.fleets) {
+    if (flt.owner !== factionId) continue;
+    power += flt.ships.interceptor * 28 + flt.ships.frigate * 75;
+  }
+  return Math.round(power);
+}
+
+function getClosestColonyDistance(state: GameState, a: FactionId, b: FactionId): number {
+  const colsA = getFactionColonies(state, a);
+  const colsB = getFactionColonies(state, b);
+  let best = 9999;
+  for (const ca of colsA) {
+    for (const cb of colsB) {
+      const d = Math.hypot(ca.x - cb.x, ca.y - cb.y);
+      if (d < best) best = d;
+    }
+  }
+  return best;
+}
+
+const TREATY_RANK: Record<string, number> = {
+  war: -2,
+  hostile: -1,
+  neutral: 0,
+  trade: 1,
+  non_aggression: 2,
+  alliance: 3,
+};
+
+export function evaluateDiplomaticProposal(
   state: GameState,
   factionId: FactionId,
-  action: 'gift' | 'trade' | 'non_aggression' | 'alliance' | 'peace' | 'declare_war' | 'demand_tribute'
-): CommandResult {
+  action: DiplomaticActionType
+): DiplomaticProposalAssessment {
   const f = state.factions[factionId];
+  const base: DiplomaticProposalAssessment = {
+    action,
+    factionId,
+    title: action.toUpperCase(),
+    summary: '',
+    benefitsText: '',
+    risksText: '',
+    allowed: true,
+    costCredits: 0,
+    deliberationSeconds: 14,
+    factors: [],
+    score: 0,
+    chancePct: 50,
+    outlookLabel: 'UNCERTAIN',
+  };
+
   if (!f || factionId === 'player' || !f.alive) {
-    return { ok: false, message: 'Faction unavailable.' };
+    return { ...base, allowed: false, blockReason: 'Faction is no longer active.' };
   }
 
-  if (action === 'gift') {
-    const cost = 300;
-    if (state.factions.player.credits < cost) {
-      return { ok: false, message: `Diplomatic gift requires ${cost} Cr.` };
-    }
-    state.factions.player.credits -= cost;
-    f.credits += cost;
-    f.relationToPlayer = Math.min(100, f.relationToPlayer + 18);
-    if (f.treatyWithPlayer === 'hostile' && f.relationToPlayer >= -15) {
-      f.treatyWithPlayer = 'neutral';
-    }
-    return { ok: true, message: `Sent ${cost} Cr aid to ${f.name} (Relations +18).`, sound: 'hail' };
-  }
+  const pendingToFaction = state.pendingProposals.find((p) => p.targetFaction === factionId);
+  const playerPower = getFactionMilitaryPower(state, 'player');
+  const theirPower = Math.max(1, getFactionMilitaryPower(state, factionId));
+  const powerRatio = playerPower / theirPower;
+  const closestDist = getClosestColonyDistance(state, 'player', factionId);
+  const playerCols = getFactionColonies(state, 'player').length;
+  const theirCols = getFactionColonies(state, factionId).length;
+  const currentRank = TREATY_RANK[f.treatyWithPlayer] ?? 0;
 
   if (action === 'declare_war') {
+    base.title = `Declare War on ${f.name}`;
+    base.summary = `Formally sever all diplomatic ties and authorize unrestricted missile and fleet strikes against ${f.name}.`;
+    base.benefitsText = 'Immediate authorization to bombard and capture rival colonies.';
+    base.risksText = 'Terminates all trade dividends, plunges relations by -50, and triggers retaliatory strikes.';
+    base.deliberationSeconds = 0;
+    base.chancePct = 100;
+    base.outlookLabel = 'UNILATERAL';
+    if (f.treatyWithPlayer === 'war') {
+      base.allowed = false;
+      base.blockReason = `Already at war with ${f.name}.`;
+    }
+    return base;
+  }
+
+  if (pendingToFaction) {
+    base.allowed = false;
+    base.blockReason = `An envoy is already awaiting ${f.name}'s reply (${Math.ceil(pendingToFaction.remainingSeconds)}s).`;
+  }
+
+  const factors: DiplomaticFactor[] = [];
+
+  if (action === 'gift') {
+    base.title = `Send Diplomatic Aid to ${f.name}`;
+    base.summary = `Dispatch a 300 Cr goodwill freighter to ${f.name} to ease tensions and build diplomatic trust.`;
+    base.benefitsText = 'Raises relations by +12 to +18 (scaled by faction temperament) once delivered.';
+    base.risksText = 'Costs 300 Cr upfront. Enforces a 25-day cooldown between aid shipments.';
+    base.costCredits = 300;
+    base.deliberationSeconds = 10;
+    base.chancePct = f.treatyWithPlayer === 'war' ? 35 : 95;
+    base.outlookLabel = f.treatyWithPlayer === 'war' ? 'UNLIKELY' : 'CERTAIN';
+    factors.push({
+      label: f.treatyWithPlayer === 'war' ? 'Active State of War' : 'Aid Freighter Goodwill',
+      delta: f.treatyWithPlayer === 'war' ? -25 : 40,
+    });
+    if (f.personality === 'mercantile') factors.push({ label: 'Mercantile Appreciation', delta: 12 });
+    if (f.personality === 'hive') factors.push({ label: 'Hive Suspicion of Outsiders', delta: -8 });
+    base.factors = factors;
+
+    if (base.allowed && f.giftCooldownDays > 0) {
+      base.allowed = false;
+      base.blockReason = `Recent aid still being processed (${Math.ceil(f.giftCooldownDays)}d cooldown).`;
+    } else if (base.allowed && state.factions.player.credits < base.costCredits) {
+      base.allowed = false;
+      base.blockReason = `Requires ${base.costCredits} Cr.`;
+    }
+    return base;
+  }
+
+  // Cooldown check for treaty/tribute proposals after recent rejection
+  if (base.allowed && f.proposalCooldownDays > 0 && action !== 'peace') {
+    base.allowed = false;
+    base.blockReason = `${f.name} council is in recess after recent talks (${Math.ceil(f.proposalCooldownDays)}d).`;
+  }
+
+  // Shared real strategic factors
+  const relFactor = Math.round(f.relationToPlayer * 0.65);
+  factors.push({ label: `Current Relations (${Math.round(f.relationToPlayer)})`, delta: relFactor });
+
+  if (action === 'trade') {
+    base.title = `Propose Trade Pact to ${f.name}`;
+    base.summary = `Open shared shipping lanes and tariff exemptions between TetraCorp and ${f.name}.`;
+    base.benefitsText = '+22 Cr/day trade dividend, +6% ore sale prices, and +8 relations upon ratification.';
+    base.risksText = 'Rejection incurs a brief diplomatic cooldown and -4 relations.';
+    base.deliberationSeconds = 12;
+
+    if (base.allowed && f.treatyWithPlayer === 'war') {
+      base.allowed = false;
+      base.blockReason = 'Negotiate a ceasefire before proposing trade.';
+    } else if (base.allowed && currentRank >= TREATY_RANK.trade) {
+      base.allowed = false;
+      base.blockReason =
+        f.treatyWithPlayer === 'trade'
+          ? 'Trade Pact is already active.'
+          : `Superseded by active ${f.treatyWithPlayer.replace('_', ' ').toUpperCase()} treaty.`;
+    }
+
+    if (f.personality === 'mercantile') factors.push({ label: 'Rigellian Mercantile Doctrine', delta: 18 });
+    if (f.personality === 'shadow') factors.push({ label: 'Vexari Commercial Opportunism', delta: 8 });
+    if (f.personality === 'hive') factors.push({ label: 'Mauna Xenophobia', delta: -12 });
+    if (f.personality === 'raider') factors.push({ label: 'Brak Disdain for Merchants', delta: -16 });
+    if (hasAdvisor(state, 'broker')) factors.push({ label: 'TetraCorp Broker Envoy', delta: 12 });
+    if (closestDist < 420) {
+      factors.push({
+        label: f.personality === 'hive' ? 'Border Encroachment' : 'Close Trade Lanes',
+        delta: f.personality === 'hive' ? -10 : 8,
+      });
+    }
+    factors.push({ label: 'Council Threshold', delta: -12 });
+  } else if (action === 'non_aggression') {
+    base.title = `Propose Non-Aggression Pact to ${f.name}`;
+    base.summary = `Establish mutual border guarantees and missile-free buffer zones with ${f.name}.`;
+    base.benefitsText = 'Deters hostile raids/tribute demands, preserves trade, and grants +8 relations once ratified.';
+    base.risksText = 'Cannot be re-signed while active. Rejection sets a 16-day council cooldown.';
+    base.deliberationSeconds = 15;
+
+    if (base.allowed && f.treatyWithPlayer === 'war') {
+      base.allowed = false;
+      base.blockReason = 'Negotiate peace before proposing Non-Aggression.';
+    } else if (base.allowed && currentRank >= TREATY_RANK.non_aggression) {
+      base.allowed = false;
+      base.blockReason =
+        f.treatyWithPlayer === 'non_aggression'
+          ? 'Non-Aggression Pact is already active.'
+          : 'Superseded by Full Sector Alliance.';
+    }
+
+    if (f.treatyWithPlayer === 'trade') factors.push({ label: 'Existing Trade Trust', delta: 12 });
+    if (powerRatio >= 1.25) factors.push({ label: 'Your Military Deterrence', delta: 14 });
+    else if (powerRatio < 0.7) factors.push({ label: 'Perceived Military Weakness', delta: -12 });
+    if (f.personality === 'raider') factors.push({ label: 'Brak Warclan Aggression', delta: -14 });
+    if (f.personality === 'hive' && closestDist < 380) {
+      factors.push({ label: 'Territorial Border Friction', delta: -14 });
+    }
+    factors.push({ label: 'Treaty Scrutiny', delta: -22 });
+  } else if (action === 'alliance') {
+    base.title = `Propose Full Sector Alliance to ${f.name}`;
+    base.summary = `Bind TetraCorp and ${f.name} into a permanent strategic alliance toward Sector Hegemony.`;
+    base.benefitsText = '+35 Cr/day joint commerce, +6% ore prices, ends hostile spying, and counts toward Hegemony Victory.';
+    base.risksText = 'High trust bar — requires strong relations, prior treaties, and credible fleet strength.';
+    base.deliberationSeconds = 18;
+
+    if (base.allowed && f.treatyWithPlayer === 'war') {
+      base.allowed = false;
+      base.blockReason = 'Cannot propose alliance while at war.';
+    } else if (base.allowed && f.treatyWithPlayer === 'alliance') {
+      base.allowed = false;
+      base.blockReason = 'Full Sector Alliance is already active.';
+    }
+
+    if (f.treatyWithPlayer === 'non_aggression') factors.push({ label: 'Non-Aggression Foundation', delta: 16 });
+    else if (f.treatyWithPlayer === 'trade') factors.push({ label: 'Trade Partnership', delta: 8 });
+    else factors.push({ label: 'No Prior Treaty', delta: -18 });
+
+    if (powerRatio >= 1.1) factors.push({ label: 'Credible Fleet Partner', delta: 10 });
+    else factors.push({ label: 'Insufficient Military Weight', delta: -12 });
+
+    if (f.personality === 'mercantile') factors.push({ label: 'Rigellian Cooperative Ethos', delta: 8 });
+    if (f.personality === 'hive') factors.push({ label: 'Mauna Isolationism', delta: -14 });
+    if (f.personality === 'shadow') factors.push({ label: 'Vexari Distrust of Commitments', delta: -12 });
+    factors.push({ label: 'Alliance Commitment Bar', delta: -42 });
+  } else if (action === 'peace') {
+    const peaceFee =
+      powerRatio >= 1.35 ? 150 : f.relationToPlayer < -55 ? 420 : 280;
+    base.title = `Offer Ceasefire to ${f.name}`;
+    base.summary = `Transmit formal ceasefire terms with ${peaceFee} Cr in escrowed war reparations to end hostilities.`;
+    base.benefitsText = 'Ends active war and restores Neutral status (+25 relations).';
+    base.risksText = `${peaceFee} Cr escrowed during talks (fully refunded if ${f.name} rejects peace).`;
+    base.costCredits = peaceFee;
+    base.deliberationSeconds = 14;
+
+    if (base.allowed && f.treatyWithPlayer !== 'war') {
+      base.allowed = false;
+      base.blockReason = `Not currently at war with ${f.name}.`;
+    } else if (base.allowed && state.factions.player.credits < peaceFee) {
+      base.allowed = false;
+      base.blockReason = `Requires ${peaceFee} Cr for escrowed reparations.`;
+    }
+
+    factors.push({ label: `Escrowed Reparations (${peaceFee} Cr)`, delta: 22 });
+    if (powerRatio >= 1.3) factors.push({ label: 'Your Battlefield Advantage', delta: 22 });
+    else if (powerRatio < 0.75) factors.push({ label: 'Enemy Expects Victory', delta: -18 });
+    if (theirCols === 1 && playerCols >= 2) factors.push({ label: 'Enemy War Exhaustion', delta: 18 });
+    if (f.personality === 'raider') factors.push({ label: 'Brak Bloodlust', delta: -12 });
+    factors.push({ label: 'Wartime Bitterness', delta: -16 });
+  } else if (action === 'demand_tribute') {
+    base.title = `Demand Tribute from ${f.name}`;
+    base.summary = `Issue an ultimatum demanding sector protection payments backed by your fleet strength.`;
+    base.benefitsText = 'If intimidated, yields 200–450 Cr from their treasury.';
+    base.risksText = 'Immediately damages relations (-18). Refusal risks an outright declaration of war!';
+    base.deliberationSeconds = 11;
+
+    if (powerRatio >= 1.7) factors.push({ label: 'Overwhelming Military Superiority', delta: 38 });
+    else if (powerRatio >= 1.25) factors.push({ label: 'Superior Military Force', delta: 16 });
+    else factors.push({ label: 'Unconvincing Threat', delta: -34 });
+
+    if (playerCols > theirCols) factors.push({ label: `Colony Advantage (${playerCols} vs ${theirCols})`, delta: 14 });
+    if (f.credits < 260) factors.push({ label: 'Low Enemy Treasury', delta: -24 });
+    if (f.personality === 'raider') factors.push({ label: 'Brak Defiance', delta: -28 });
+    if (f.personality === 'mercantile') factors.push({ label: 'Pragmatic Risk Aversion', delta: 10 });
+    factors.push({ label: 'Diplomatic Resentment', delta: -18 });
+  }
+
+  const score = factors.reduce((acc, item) => acc + item.delta, 0);
+  // Convert score into smooth probability (score 0 => 50%, +35 => ~85%, -35 => ~15%)
+  const chancePct = Math.max(5, Math.min(95, Math.round(50 + score * 1.05)));
+  const outlookLabel: DiplomaticProposalAssessment['outlookLabel'] =
+    chancePct >= 80
+      ? 'CERTAIN'
+      : chancePct >= 60
+        ? 'FAVORABLE'
+        : chancePct >= 40
+          ? 'UNCERTAIN'
+          : chancePct >= 20
+            ? 'UNLIKELY'
+            : 'HOSTILE';
+
+  base.factors = factors;
+  base.score = score;
+  base.chancePct = chancePct;
+  base.outlookLabel = outlookLabel;
+  return base;
+}
+
+export function sendDiplomaticProposal(
+  state: GameState,
+  factionId: FactionId,
+  action: DiplomaticActionType
+): CommandResult {
+  const assessment = evaluateDiplomaticProposal(state, factionId, action);
+  if (!assessment.allowed) {
+    return { ok: false, message: assessment.blockReason ?? 'Diplomatic action unavailable.' };
+  }
+
+  const f = state.factions[factionId];
+
+  // Unilateral declaration of war takes effect immediately upon player confirmation
+  if (action === 'declare_war') {
+    state.pendingProposals = state.pendingProposals.filter((p) => p.targetFaction !== factionId);
     f.treatyWithPlayer = 'war';
     f.relationToPlayer = Math.max(-100, f.relationToPlayer - 50);
-    pushAlert(state, 'warning', `War Declared on ${f.name}`, 'All treaties terminated. Expect retaliation.', { factionId });
+    pushAlert(state, 'warning', `War Declared on ${f.name}`, 'All treaties terminated. Expect retaliation.', {
+      factionId,
+    });
     return { ok: true, message: `Declared war on ${f.name}!`, sound: 'alert' };
   }
 
-  if (action === 'peace') {
-    if (f.treatyWithPlayer !== 'war') return { ok: false, message: 'Not currently at war.' };
-    const peaceFee = f.relationToPlayer < -50 ? 450 : 250;
-    if (state.factions.player.credits < peaceFee) {
-      return { ok: false, message: `Ceasefire reparations require ${peaceFee} Cr.` };
-    }
-    state.factions.player.credits -= peaceFee;
-    f.credits += peaceFee;
-    f.treatyWithPlayer = 'neutral';
-    f.relationToPlayer = Math.max(-15, f.relationToPlayer + 32);
-    return { ok: true, message: `${f.name} accepted ceasefire for ${peaceFee} Cr.`, sound: 'hail' };
+  // Escrow upfront credits if applicable
+  if (assessment.costCredits > 0) {
+    state.factions.player.credits = Math.max(0, state.factions.player.credits - assessment.costCredits);
   }
 
-  if (action === 'trade') {
-    if (f.treatyWithPlayer === 'war') return { ok: false, message: 'Cannot sign Trade Pact while at war.' };
-    const threshold = f.personality === 'mercantile' ? 0 : 12;
-    if (f.relationToPlayer < threshold) {
-      return { ok: false, message: `${f.name} declined (requires relations >= ${threshold}).` };
-    }
-    f.treatyWithPlayer = 'trade';
-    f.relationToPlayer = Math.min(100, f.relationToPlayer + 10);
-    return { ok: true, message: `Signed Trade Pact with ${f.name} (+22 Cr/day & +6% ore prices)!`, sound: 'complete' };
-  }
-
-  if (action === 'non_aggression') {
-    if (f.treatyWithPlayer === 'war') return { ok: false, message: 'Negotiate peace first.' };
-    if (f.relationToPlayer < 22) {
-      return { ok: false, message: `${f.name} declined Non-Aggression Pact (requires relations >= 22).` };
-    }
-    f.treatyWithPlayer = 'non_aggression';
-    f.relationToPlayer = Math.min(100, f.relationToPlayer + 12);
-    return { ok: true, message: `Non-Aggression Pact ratified with ${f.name}.`, sound: 'complete' };
-  }
-
-  if (action === 'alliance') {
-    if (f.treatyWithPlayer === 'war') return { ok: false, message: 'Cannot ally while at war.' };
-    if (f.relationToPlayer < 55) {
-      return { ok: false, message: `${f.name} declined Full Alliance (requires relations >= 55).` };
-    }
-    f.treatyWithPlayer = 'alliance';
-    f.relationToPlayer = Math.min(100, f.relationToPlayer + 15);
-    pushAlert(state, 'success', `Alliance Formed with ${f.name}`, 'Shared intel and +35 Cr/day joint commerce.');
-    return { ok: true, message: `Formed Full Sector Alliance with ${f.name}!`, sound: 'complete' };
-  }
-
+  // Demanding tribute immediately sours relations even while they deliberate
   if (action === 'demand_tribute') {
-    const playerColonies = getFactionColonies(state, 'player').length;
-    const theirColonies = getFactionColonies(state, factionId).length;
-    f.relationToPlayer = Math.max(-100, f.relationToPlayer - 16);
-    if (playerColonies > theirColonies && f.credits >= 250 && f.personality !== 'raider') {
-      const tribute = Math.min(450, Math.round(f.credits * 0.3));
+    f.relationToPlayer = Math.max(-100, f.relationToPlayer - 14);
+  }
+
+  state.pendingProposals.push({
+    id: allocId(state, 'prop'),
+    targetFaction: factionId,
+    action,
+    sentDay: state.stardateDay,
+    remainingSeconds: assessment.deliberationSeconds,
+    totalSeconds: assessment.deliberationSeconds,
+    offeredCredits: assessment.costCredits,
+  });
+
+  const approxDays = Math.max(2, Math.round(assessment.deliberationSeconds / 4));
+  return {
+    ok: true,
+    message: `Envoy dispatched to ${f.name} (${assessment.title}). Response expected in ~${approxDays} days.`,
+    sound: 'hail',
+  };
+}
+
+export function resolvePendingProposal(
+  state: GameState,
+  proposal: PendingDiplomaticProposal,
+  rngVal = Math.random()
+): { sound: SoundCue; accepted: boolean } {
+  const f = state.factions[proposal.targetFaction];
+  if (!f || !f.alive) {
+    if (proposal.offeredCredits > 0) {
+      state.factions.player.credits += proposal.offeredCredits;
+    }
+    return { sound: 'click', accepted: false };
+  }
+
+  // Temporarily exclude this proposal while evaluating live strategic factors
+  const prevPending = state.pendingProposals;
+  state.pendingProposals = prevPending.filter((p) => p.id !== proposal.id);
+  const live = evaluateDiplomaticProposal(state, proposal.targetFaction, proposal.action);
+  state.pendingProposals = prevPending;
+
+  const accepted = rngVal < live.chancePct / 100;
+
+  if (proposal.action === 'gift') {
+    f.giftCooldownDays = 25;
+    if (accepted) {
+      f.credits += proposal.offeredCredits;
+      const gain = f.personality === 'mercantile' ? 18 : f.personality === 'hive' ? 12 : 15;
+      f.relationToPlayer = Math.min(100, f.relationToPlayer + gain);
+      if (f.treatyWithPlayer === 'hostile' && f.relationToPlayer >= -15) {
+        f.treatyWithPlayer = 'neutral';
+      }
+      const text = `${f.name} accepted your ${proposal.offeredCredits} Cr aid convoy. Bilateral relations improved (+${gain}).`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_accepted',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'success', `Aid Received: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'hail', accepted: true };
+    } else {
+      // War-time refusal returns the convoy credits
+      state.factions.player.credits += proposal.offeredCredits;
+      const text = `${f.name} turned back your aid freighter amidst ongoing hostilities. Credits returned.`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_rejected',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'warning', `Aid Refused: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'alert', accepted: false };
+    }
+  }
+
+  if (proposal.action === 'trade') {
+    if (accepted && f.treatyWithPlayer !== 'war' && (TREATY_RANK[f.treatyWithPlayer] ?? 0) < TREATY_RANK.trade) {
+      f.treatyWithPlayer = 'trade';
+      f.relationToPlayer = Math.min(100, f.relationToPlayer + 8);
+      f.proposalCooldownDays = 10;
+      const text = `${f.name} ratified your Trade Pact! Shared commerce yields +22 Cr/day and +6% ore prices.`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_accepted',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'success', `Trade Pact Ratified: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'complete', accepted: true };
+    }
+  } else if (proposal.action === 'non_aggression') {
+    if (
+      accepted &&
+      f.treatyWithPlayer !== 'war' &&
+      (TREATY_RANK[f.treatyWithPlayer] ?? 0) < TREATY_RANK.non_aggression
+    ) {
+      f.treatyWithPlayer = 'non_aggression';
+      f.relationToPlayer = Math.min(100, f.relationToPlayer + 8);
+      f.proposalCooldownDays = 12;
+      const text = `${f.name} council ratified the Non-Aggression Pact. Mutual borders are now formally recognized.`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_accepted',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'success', `Non-Aggression Pact: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'complete', accepted: true };
+    }
+  } else if (proposal.action === 'alliance') {
+    if (accepted && f.treatyWithPlayer !== 'war' && f.treatyWithPlayer !== 'alliance') {
+      f.treatyWithPlayer = 'alliance';
+      f.relationToPlayer = Math.min(100, f.relationToPlayer + 12);
+      f.proposalCooldownDays = 15;
+      const text = `${f.name} agreed to a Full Sector Alliance! Joint commerce pays +35 Cr/day and unites our sector charter.`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_accepted',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'success', `Alliance Formed: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'complete', accepted: true };
+    }
+  } else if (proposal.action === 'peace') {
+    if (accepted && f.treatyWithPlayer === 'war') {
+      f.credits += proposal.offeredCredits;
+      f.treatyWithPlayer = 'neutral';
+      f.relationToPlayer = Math.max(-15, f.relationToPlayer + 25);
+      f.proposalCooldownDays = 12;
+      const text = `${f.name} accepted your ceasefire terms (${proposal.offeredCredits} Cr reparations). Hostilities have ceased.`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_accepted',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'success', `Ceasefire Signed: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'complete', accepted: true };
+    } else {
+      // Refund escrowed peace reparations on rejection
+      state.factions.player.credits += proposal.offeredCredits;
+      f.proposalCooldownDays = 14;
+      const text = `${f.name} rejected your ceasefire offer! Escrowed ${proposal.offeredCredits} Cr reparations were returned.`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_rejected',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'warning', `Ceasefire Rejected: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'alert', accepted: false };
+    }
+  } else if (proposal.action === 'demand_tribute') {
+    f.proposalCooldownDays = 18;
+    if (accepted && f.credits >= 200) {
+      const tribute = Math.min(450, Math.max(200, Math.round(f.credits * 0.28)));
       f.credits -= tribute;
       state.factions.player.credits += tribute;
-      return { ok: true, message: `${f.name} yielded ${tribute} Cr in tribute!`, sound: 'cash' };
+      const text = `Intimidated by your fleet strength, ${f.name} wired ${tribute} Cr in tribute!`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_accepted',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'success', `Tribute Paid: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'cash', accepted: true };
+    } else {
+      f.relationToPlayer = Math.max(-100, f.relationToPlayer - 10);
+      if (f.relationToPlayer <= -45) f.treatyWithPlayer = 'war';
+      const text = `${f.name} flatly refused your tribute ultimatum${f.treatyWithPlayer === 'war' ? ' and mobilized for WAR!' : '!'}`;
+      state.diplomaticInbox.unshift({
+        id: allocId(state, 'msg'),
+        from: f.id,
+        day: state.stardateDay,
+        kind: 'proposal_rejected',
+        text,
+        resolved: false,
+      });
+      pushAlert(state, 'warning', `Ultimatum Rejected: ${f.name}`, text, {
+        factionId: f.id,
+        autoPauseKind: 'diplomacy',
+      });
+      return { sound: 'alert', accepted: false };
     }
-    if (f.relationToPlayer <= -45) f.treatyWithPlayer = 'war';
-    return { ok: false, message: `${f.name} rejected your demand and relations soured!`, sound: 'alert' };
   }
 
-  return { ok: false, message: 'Unknown diplomatic action.' };
+  // Generic rejection for trade / non_aggression / alliance
+  f.proposalCooldownDays = 16;
+  f.relationToPlayer = Math.max(-100, f.relationToPlayer - 4);
+  const labelMap: Record<DiplomaticActionType, string> = {
+    gift: 'diplomatic aid',
+    trade: 'Trade Pact',
+    non_aggression: 'Non-Aggression Pact',
+    alliance: 'Full Sector Alliance',
+    peace: 'ceasefire',
+    declare_war: 'war declaration',
+    demand_tribute: 'tribute demand',
+  };
+  const rejectText = `After council deliberation, ${f.name} declined your ${labelMap[proposal.action]} proposal (estimated odds were ${live.chancePct}%).`;
+  state.diplomaticInbox.unshift({
+    id: allocId(state, 'msg'),
+    from: f.id,
+    day: state.stardateDay,
+    kind: 'proposal_rejected',
+    text: rejectText,
+    resolved: false,
+  });
+  pushAlert(state, 'warning', `Proposal Declined: ${f.name}`, rejectText, {
+    factionId: f.id,
+    autoPauseKind: 'diplomacy',
+  });
+  return { sound: 'hail', accepted: false };
 }
 
 export function respondDiplomaticMessage(

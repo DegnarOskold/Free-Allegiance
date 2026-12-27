@@ -185,6 +185,13 @@ export function importSaveFromJson(raw: string): { ok: boolean; state?: GameStat
     }
     // Ensure transient fields & newer optional defaults exist
     s.effects = [];
+    if (!Array.isArray(s.pendingProposals)) {
+      s.pendingProposals = [];
+    }
+    for (const f of Object.values(s.factions)) {
+      if (typeof f.giftCooldownDays !== 'number') f.giftCooldownDays = 0;
+      if (typeof f.proposalCooldownDays !== 'number') f.proposalCooldownDays = 0;
+    }
     if (!s.settings) {
       s.settings = {
         autoPauseOnDanger: true,
