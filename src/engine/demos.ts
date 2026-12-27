@@ -657,24 +657,51 @@ export function evaluateDemoSession(
   let locateTab: DemoEvalResult['locateTab'] = 'sector';
   let locateAsteroidId: string | null = session.primaryAsteroidId;
 
+  const buildingPct = (
+    ast: Asteroid | undefined,
+    pred: (b: Asteroid['buildings'][number]) => boolean
+  ): number | null => {
+    if (!ast) return null;
+    const inProg = ast.buildings.find((b) => pred(b) && b.buildProgress < 1);
+    return inProg ? Math.min(99, Math.round(inProg.buildProgress * 100)) : null;
+  };
+
   switch (session.demoId) {
     case 'colony_mining': {
       const enteredSurface = ui.activeTab === 'colony' || Boolean(session.flags.enteredColony);
       if (enteredSurface) session.flags.enteredColony = true;
 
-      const mineOnVein = Boolean(
-        primary?.buildings.some((b) => {
-          if (b.type !== 'ore_mine') return false;
-          const t = primary.tiles[b.y * primary.gridSize + b.x];
-          return t?.terrain === 'vein';
-        })
+      const isVeinMine = (b: Asteroid['buildings'][number]) => {
+        if (b.type !== 'ore_mine' || !primary) return false;
+        const t = primary.tiles[b.y * primary.gridSize + b.x];
+        return t?.terrain === 'vein';
+      };
+      const mineOnVein = Boolean(primary?.buildings.some((b) => isVeinMine(b) && b.buildProgress >= 1));
+      const minePct = mineOnVein ? null : buildingPct(primary, isVeinMine);
+
+      const hasRefinery = Boolean(
+        primary?.buildings.some((b) => b.type === 'ore_refinery' && b.buildProgress >= 1)
       );
-      const hasRefinery = Boolean(primary?.buildings.some((b) => b.type === 'ore_refinery'));
+      const refPct = hasRefinery ? null : buildingPct(primary, (b) => b.type === 'ore_refinery');
 
       tasks = [
         { id: 'surface', label: 'Enter Colony Surface view', done: enteredSurface },
-        { id: 'vein_mine', label: 'Build Auto Ore Mine on a glowing vein', done: mineOnVein },
-        { id: 'refinery', label: 'Build an Ore Refinery (+45% output)', done: hasRefinery },
+        {
+          id: 'vein_mine',
+          label:
+            minePct !== null
+              ? `Build Auto Ore Mine on a glowing vein (building ${minePct}%)`
+              : 'Build Auto Ore Mine on a glowing vein',
+          done: mineOnVein,
+        },
+        {
+          id: 'refinery',
+          label:
+            refPct !== null
+              ? `Build an Ore Refinery (+45% output — building ${refPct}%)`
+              : 'Build an Ore Refinery (+45% output)',
+          done: hasRefinery,
+        },
       ];
 
       if (!enteredSurface) {
@@ -682,13 +709,17 @@ export function evaluateDemoSession(
         highlightSelector = '[data-action="enter-colony"], [data-tab="colony"]';
         locateTab = 'colony';
       } else if (!mineOnVein && primary) {
-        highlightTiles = primary.tiles
-          .filter((t) => t.terrain === 'vein' && t.buildingId === null)
-          .map((t) => ({ x: t.x, y: t.y }));
-        highlightSelector = '[data-action="select-build"][data-type="ore_mine"]';
+        if (minePct === null) {
+          highlightTiles = primary.tiles
+            .filter((t) => t.terrain === 'vein' && t.buildingId === null)
+            .map((t) => ({ x: t.x, y: t.y }));
+          highlightSelector = '[data-action="select-build"][data-type="ore_mine"]';
+        }
         locateTab = 'colony';
       } else if (!hasRefinery) {
-        highlightSelector = '[data-action="select-build"][data-type="ore_refinery"]';
+        if (refPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="ore_refinery"]';
+        }
         locateTab = 'colony';
       }
       break;
@@ -696,25 +727,47 @@ export function evaluateDemoSession(
 
     case 'colony_crisis': {
       const powerFixed = Boolean(primary && primary.powerProduced >= primary.powerConsumed);
+      const solarPct = powerFixed ? null : buildingPct(primary, (b) => b.type === 'solar_array' || b.type === 'fusion_reactor');
       const foodFixed = Boolean(primary && primary.foodProduced >= primary.population);
+      const hydroPct = foodFixed ? null : buildingPct(primary, (b) => b.type === 'hydro_farm');
       const allRepaired = Boolean(
-        primary && primary.buildings.every((b) => b.buildProgress < 1 || b.hp >= b.maxHp)
+        primary && primary.buildings.every((b) => b.buildProgress >= 1 && b.hp >= b.maxHp)
       );
 
       tasks = [
-        { id: 'power', label: 'Restore Power (MW produced ≥ consumed)', done: powerFixed },
-        { id: 'food', label: 'Build Hydroponics Bay (Food ≥ Pop)', done: foodFixed },
+        {
+          id: 'power',
+          label:
+            solarPct !== null
+              ? `Restore Power (MW produced ≥ consumed — building ${solarPct}%)`
+              : 'Restore Power (MW produced ≥ consumed)',
+          done: powerFixed,
+        },
+        {
+          id: 'food',
+          label:
+            hydroPct !== null
+              ? `Build Hydroponics Bay (Food ≥ Pop — building ${hydroPct}%)`
+              : 'Build Hydroponics Bay (Food ≥ Pop)',
+          done: foodFixed,
+        },
         { id: 'repair', label: 'Tap damaged Habitat & REPAIR it', done: allRepaired },
       ];
       locateTab = 'colony';
       if (!powerFixed) {
-        highlightSelector = '[data-action="select-build"][data-type="solar_array"]';
+        if (solarPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="solar_array"]';
+        }
       } else if (!foodFixed) {
-        highlightSelector = '[data-action="select-build"][data-type="hydro_farm"]';
+        if (hydroPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="hydro_farm"]';
+        }
       } else if (!allRepaired && primary) {
         const dmg = primary.buildings.find((b) => b.buildProgress >= 1 && b.hp < b.maxHp);
-        if (dmg) highlightTiles = [{ x: dmg.x, y: dmg.y }];
-        highlightSelector = '[data-action="repair-building"]';
+        if (dmg) {
+          highlightTiles = [{ x: dmg.x, y: dmg.y }];
+          highlightSelector = '[data-action="repair-building"]';
+        }
       }
       break;
     }
@@ -741,21 +794,30 @@ export function evaluateDemoSession(
       const licensed = state.factions.player.blueprints.length >= 2; // started with trade_beacon
       const hiredAdvisor = state.market.hiredAdvisors.length >= 1;
       const soldOre = state.market.totalSales > 0;
-      const builtRelay = countFactionBuildings(state, 'player', 'trade_beacon') > 0 ||
-        Boolean(primary?.buildings.some((b) => b.type === 'trade_beacon'));
+      const builtRelay = countFactionBuildings(state, 'player', 'trade_beacon') > 0;
+      const relayPct = builtRelay ? null : buildingPct(primary, (b) => b.type === 'trade_beacon');
 
       tasks = [
         { id: 'bp', label: 'License any Sci-Tek Blueprint in TRADE', done: licensed },
         { id: 'adv', label: 'Hire a Sector Advisor in TRADE', done: hiredAdvisor },
         { id: 'sell', label: 'Sell ore to the docked Freighter', done: soldOre },
-        { id: 'relay', label: 'Build a TetraCorp Relay (TRD) on colony', done: builtRelay },
+        {
+          id: 'relay',
+          label:
+            relayPct !== null
+              ? `Build a TetraCorp Relay (TRD — building ${relayPct}%)`
+              : 'Build a TetraCorp Relay (TRD) on colony',
+          done: builtRelay,
+        },
       ];
       if (!licensed || !hiredAdvisor || !soldOre) {
         locateTab = 'tetracorp';
         highlightSelector = '[data-tab="tetracorp"]';
       } else {
         locateTab = 'colony';
-        highlightSelector = '[data-action="select-build"][data-type="trade_beacon"]';
+        if (relayPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="trade_beacon"]';
+        }
       }
       break;
     }
@@ -874,28 +936,52 @@ export function evaluateDemoSession(
     }
 
     case 'missile_defense': {
-      const builtLaser = Boolean(primary?.buildings.some((b) => b.type === 'defense_laser'));
-      const builtShield = Boolean(primary?.buildings.some((b) => b.type === 'shield_gen'));
+      const builtLaser = Boolean(
+        primary?.buildings.some((b) => b.type === 'defense_laser' && b.buildProgress >= 1)
+      );
+      const laserPct = builtLaser ? null : buildingPct(primary, (b) => b.type === 'defense_laser');
+      const builtShield = Boolean(
+        primary?.buildings.some((b) => b.type === 'shield_gen' && b.buildProgress >= 1)
+      );
+      const shieldPct = builtShield ? null : buildingPct(primary, (b) => b.type === 'shield_gen');
       const salvoCleared = state.missiles.filter((m) => m.targetAsteroidId === primary?.id).length === 0;
-      const survived = Boolean(primary && primary.owner === 'player' && salvoCleared && (builtLaser || builtShield));
+      const survived = Boolean(primary && primary.owner === 'player' && salvoCleared && builtLaser && builtShield);
 
       tasks = [
-        { id: 'laser', label: 'Build a Point-Defense Laser (LAS)', done: builtLaser },
-        { id: 'shield', label: 'Build an Aegis Shield Generator (SHD)', done: builtShield },
+        {
+          id: 'laser',
+          label:
+            laserPct !== null
+              ? `Build a Point-Defense Laser (LAS — building ${laserPct}%)`
+              : 'Build a Point-Defense Laser (LAS)',
+          done: builtLaser,
+        },
+        {
+          id: 'shield',
+          label:
+            shieldPct !== null
+              ? `Build an Aegis Shield Generator (SHD — building ${shieldPct}%)`
+              : 'Build an Aegis Shield Generator (SHD)',
+          done: builtShield,
+        },
         { id: 'survive', label: 'Survive the incoming 3-missile salvo', done: survived },
       ];
       locateTab = 'colony';
       if (!builtLaser) {
-        highlightSelector = '[data-action="select-build"][data-type="defense_laser"], [data-tab="colony"]';
+        if (laserPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="defense_laser"], [data-tab="colony"]';
+        }
       } else if (!builtShield) {
-        highlightSelector = '[data-action="select-build"][data-type="shield_gen"]';
+        if (shieldPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="shield_gen"]';
+        }
       }
 
       if (!primary || primary.owner !== 'player') {
         failReason = 'Your colony was destroyed by the Brak missile salvo!';
       } else if (salvoCleared && (!builtLaser || !builtShield)) {
         failReason =
-          'The Brak missile salvo impacted before both a Point-Defense Laser and Aegis Shield Generator were deployed! Pause (⏸) right away to place defenses before impact.';
+          'The Brak missile salvo impacted before both a Point-Defense Laser and Aegis Shield Generator finished construction! Pause (⏸) right away to place defenses before impact.';
       }
       break;
     }
@@ -963,20 +1049,32 @@ export function evaluateDemoSession(
     case 'asteroid_engines': {
       const rammed = state.stats.asteroidImpacts >= 1;
       const builtEngine = Boolean(
-        session.flags.builtEngine || primary?.buildings.some((b) => b.type === 'asteroid_engine') || rammed
+        session.flags.builtEngine ||
+          primary?.buildings.some((b) => b.type === 'asteroid_engine' && b.buildProgress >= 1) ||
+          rammed
       );
       if (builtEngine) session.flags.builtEngine = true;
+      const engPct = builtEngine ? null : buildingPct(primary, (b) => b.type === 'asteroid_engine');
       const aimedThruster = Boolean(session.flags.aimedThruster || primary?.thrusterTarget !== null || rammed);
       if (aimedThruster) session.flags.aimedThruster = true;
 
       tasks = [
-        { id: 'engine', label: 'Build a Mass-Driver Engine (ENG) on Rammer-Rock', done: builtEngine },
+        {
+          id: 'engine',
+          label:
+            engPct !== null
+              ? `Build a Mass-Driver Engine (ENG — building ${engPct}%)`
+              : 'Build a Mass-Driver Engine (ENG) on Rammer-Rock',
+          done: builtEngine,
+        },
         { id: 'aim', label: 'Aim Thrusters on Sector Map into Brak-Target', done: aimedThruster },
         { id: 'ram', label: 'Trigger a Kinetic Asteroid Collision!', done: rammed },
       ];
       if (!builtEngine) {
         locateTab = 'colony';
-        highlightSelector = '[data-action="select-build"][data-type="asteroid_engine"]';
+        if (engPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="asteroid_engine"]';
+        }
       } else {
         locateTab = 'sector';
         highlightAsteroidId = target?.id ?? null;

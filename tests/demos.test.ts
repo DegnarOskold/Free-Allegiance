@@ -85,7 +85,7 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     }
   });
 
-  it('Demo 1 (colony_mining): completes after entering Colony view, placing Auto Ore Mine on vein, and adding Refinery', () => {
+  it('Demo 1 (colony_mining): completes only after Auto Ore Mine on vein and Ore Refinery finish construction', () => {
     const { state, session } = createDemoScenario('colony_mining');
     session.briefingOpen = false;
     state.speed = 1;
@@ -96,12 +96,19 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     const refTile = findOpenTile(home, false);
     expect(placeBuilding(state, home.id, 'ore_refinery', refTile.x, refTile.y).ok).toBe(true);
 
+    // Must NOT complete immediately on placement while still constructing!
+    const mid = evaluateDemoSession(state, session, defaultUi('colony', home.id));
+    expect(mid.status).toBe('playing');
+    expect(mid.tasks.find((t) => t.id === 'vein_mine')?.done).toBe(false);
+    expect(mid.tasks.find((t) => t.id === 'refinery')?.done).toBe(false);
+
+    advanceSeconds(state, 12);
     const res = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(res.status).toBe('completed');
     expect(res.tasks.every((t) => t.done)).toBe(true);
   });
 
-  it('Demo 2 (colony_crisis): rescues brownout, food shortage, and damaged Habitat Dome', () => {
+  it('Demo 2 (colony_crisis): rescues brownout, food shortage, and damaged Habitat Dome only after builds finish', () => {
     const { state, session } = createDemoScenario('colony_crisis');
     session.briefingOpen = false;
     state.speed = 1;
@@ -119,6 +126,9 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     const t2 = findOpenTile(home);
     expect(placeBuilding(state, home.id, 'hydro_farm', t2.x, t2.y).ok).toBe(true);
     expect(repairBuilding(state, home.id, damagedHab.id).ok).toBe(true);
+
+    // Still constructing -> must remain playing
+    expect(evaluateDemoSession(state, session, defaultUi('colony', home.id)).status).toBe('playing');
 
     advanceSeconds(state, 10);
     const res = evaluateDemoSession(state, session, defaultUi('colony', home.id));
@@ -145,7 +155,7 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     expect(res.status).toBe('completed');
   });
 
-  it('Demo 4 (tetracorp_economy): licenses Blueprint, hires Advisor, sells ore to docked Freighter, and builds Trade Relay', () => {
+  it('Demo 4 (tetracorp_economy): licenses Blueprint, hires Advisor, sells ore, and finishes building Trade Relay', () => {
     const { state, session } = createDemoScenario('tetracorp_economy');
     session.briefingOpen = false;
     state.speed = 1;
@@ -157,6 +167,10 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     const t = findOpenTile(home);
     expect(placeBuilding(state, home.id, 'trade_beacon', t.x, t.y).ok).toBe(true);
 
+    // Must NOT complete until Trade Relay finishes building
+    expect(evaluateDemoSession(state, session, defaultUi('colony', home.id)).status).toBe('playing');
+
+    advanceSeconds(state, 10);
     const res = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(res.status).toBe('completed');
   });

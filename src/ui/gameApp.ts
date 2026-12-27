@@ -1238,7 +1238,7 @@ export class GameApp {
       return;
     }
 
-    const sig = `${this.activeDemo.demoId}:${this.activeDemo.collapsed}:${this.activeDemo.status}:${this.lastDemoEval.tasks.map((t) => (t.done ? '1' : '0')).join('')}`;
+    const sig = `${this.activeDemo.demoId}:${this.activeDemo.collapsed}:${this.activeDemo.status}:${this.lastDemoEval.tasks.map((t) => `${t.done ? '1' : '0'}:${t.label}`).join('|')}`;
     if (!force && sig === this.lastDemoHudSig) return;
     this.lastDemoHudSig = sig;
 
