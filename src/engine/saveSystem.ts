@@ -192,6 +192,10 @@ export function importSaveFromJson(raw: string): { ok: boolean; state?: GameStat
       if (typeof f.giftCooldownDays !== 'number') f.giftCooldownDays = 0;
       if (typeof f.proposalCooldownDays !== 'number') f.proposalCooldownDays = 0;
     }
+    if (s.market.convoyCycleDuration === 72) {
+      s.market.convoyCycleDuration = 240;
+      s.market.convoyDockedDuration = 48;
+    }
     if (!s.settings) {
       s.settings = {
         autoPauseOnDanger: true,

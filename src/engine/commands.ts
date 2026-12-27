@@ -667,9 +667,6 @@ export function sellAllOres(state: GameState, reserveBasic = 12): CommandResult 
 }
 
 export function buyBlueprint(state: GameState, blueprintId: BlueprintId): CommandResult {
-  if (state.market.convoyDockedTimer <= 0) {
-    return { ok: false, message: 'Blueprints can only be purchased while the TetraCorp Convoy is docked.' };
-  }
   const f = state.factions.player;
   if (f.blueprints.includes(blueprintId)) {
     return { ok: false, message: 'Blueprint already licensed.' };

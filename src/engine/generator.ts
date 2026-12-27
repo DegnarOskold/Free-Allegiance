@@ -503,10 +503,10 @@ export function createNewGame(options: {
     market: {
       prices,
       trends,
-      convoyTimer: 26, // First convoy arrives quickly so player can interact early!
+      convoyTimer: 90, // First freighter arrives after ~22 game days
       convoyDockedTimer: 0,
-      convoyCycleDuration: 72,
-      convoyDockedDuration: 36,
+      convoyCycleDuration: 240, // 60 game days (2 months) between scheduled freighters
+      convoyDockedDuration: 48, // 12 game days docked window
       hiredAdvisors: [],
       totalSales: 0,
       quotaTarget: cfg.quota,

@@ -483,8 +483,8 @@ function updateMarket(state: GameState, dt: number, sounds: SoundCue[]): void {
       pushAlert(
         state,
         'info',
-        'TetraCorp Supply Convoy Docked',
-        'Ore trading & blueprint licensing are open for the next 36 seconds!',
+        'TetraCorp Ore Freighter Docked',
+        `Ore exchange is open for ${Math.round(m.convoyDockedDuration)}s (${Math.round(m.convoyDockedDuration / SECONDS_PER_DAY)} game days) before departure.`,
         { autoPauseKind: 'convoy' }
       );
     }

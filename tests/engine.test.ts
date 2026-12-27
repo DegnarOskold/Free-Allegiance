@@ -92,25 +92,27 @@ describe('Free Allegiance — Core Engine & Simulation', () => {
     expect(state.factions.player.credits).toBeGreaterThan(creditsAfterBuild);
   });
 
-  it('runs TetraCorp convoy cycle, sells ores, licenses blueprints, and hires advisors', () => {
+  it('runs TetraCorp freighter cadence (240s/48s), sells ores when docked, licenses Sci-Tek blueprints anytime, and hires advisors', () => {
     const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed: 99 });
-    // Before convoy docks, ore selling fails
-    expect(sellOre(state, 'ferrite', 5).ok).toBe(false);
+    expect(state.market.convoyCycleDuration).toBe(240);
+    expect(state.market.convoyDockedDuration).toBe(48);
 
-    // Summon express convoy
+    // Before freighter docks, ore selling fails — but Sci-Tek blueprints can be licensed anytime!
+    expect(sellOre(state, 'ferrite', 5).ok).toBe(false);
+    const bpRes = buyBlueprint(state, 'fusion_reactor');
+    expect(bpRes.ok).toBe(true);
+    expect(state.factions.player.blueprints).toContain('fusion_reactor');
+
+    // Summon express freighter to open ore exchange
     const summonRes = summonEmergencyConvoy(state);
     expect(summonRes.ok).toBe(true);
-    expect(state.market.convoyDockedTimer).toBeGreaterThan(0);
+    expect(state.market.convoyDockedTimer).toBe(48);
 
-    // Sell ore and license blueprint
+    // Sell ore while docked
     const crBefore = state.factions.player.credits;
     const sellRes = sellOre(state, 'ferrite', 10);
     expect(sellRes.ok).toBe(true);
     expect(state.factions.player.credits).toBeGreaterThan(crBefore);
-
-    const bpRes = buyBlueprint(state, 'fusion_reactor');
-    expect(bpRes.ok).toBe(true);
-    expect(state.factions.player.blueprints).toContain('fusion_reactor');
 
     const advRes = hireAdvisor(state, 'engineer');
     expect(advRes.ok).toBe(true);

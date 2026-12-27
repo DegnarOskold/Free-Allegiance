@@ -9,6 +9,7 @@ import {
   ORE_LIST,
   ORES,
   ROCK_TYPES,
+  SECONDS_PER_DAY,
   SHIPS,
   WARHEADS,
 } from '../data/catalog';
@@ -447,7 +448,7 @@ export function renderTetraCorpOverlay(state: GameState): string {
           ${
             owned
               ? '<span class="tag tag-alliance">LICENSED</span>'
-              : `<button class="btn btn-sm btn-primary" data-action="buy-blueprint" data-bp="${id}" ${!docked || f.credits < bp.costCredits ? 'disabled' : ''}>BUY LICENSE</button>`
+              : `<button class="btn btn-sm btn-primary" data-action="buy-blueprint" data-bp="${id}" ${f.credits < bp.costCredits ? 'disabled' : ''}>BUY LICENSE</button>`
           }
         </div>
       </div>`;
@@ -479,6 +480,9 @@ export function renderTetraCorpOverlay(state: GameState): string {
     })
     .join('');
 
+  const etaDays = Math.ceil(m.convoyTimer / SECONDS_PER_DAY);
+  const dockedDays = Math.ceil(m.convoyDockedTimer / SECONDS_PER_DAY);
+
   return `
     <div class="overlay-screen">
       <div class="overlay-header">
@@ -490,11 +494,11 @@ export function renderTetraCorpOverlay(state: GameState): string {
           <div class="row-between">
             <div>
               <div class="mono" style="font-size:14px;">
-                SUPPLY CONVOY:
+                ORE FREIGHTER:
                 ${
                   docked
-                    ? `<strong class="text-green">DOCKED (${Math.ceil(m.convoyDockedTimer)}s REMAINING)</strong>`
-                    : `<strong class="text-amber">IN TRANSIT — ETA ${Math.ceil(m.convoyTimer)}s</strong>`
+                    ? `<strong class="text-green">DOCKED (${Math.ceil(m.convoyDockedTimer)}s / ~${dockedDays}d LEFT)</strong>`
+                    : `<strong class="text-amber">IN TRANSIT — ETA ~${etaDays} DAYS (${Math.ceil(m.convoyTimer)}s)</strong>`
                 }
               </div>
               <div class="text-dim">Sale Price Multiplier: <strong class="text-cyan">×${mult.toFixed(2)}</strong> • Corporate Quota: <strong>${(m.totalSales + f.credits).toLocaleString()} / ${m.quotaTarget.toLocaleString()} Cr (${progressPct}%)</strong></div>
@@ -503,7 +507,7 @@ export function renderTetraCorpOverlay(state: GameState): string {
               ${
                 docked
                   ? `<button class="btn btn-amber" data-action="sell-all-surplus">SELL SURPLUS ORES</button>`
-                  : `<button class="btn btn-primary" data-action="summon-convoy" ${f.credits < 250 ? 'disabled' : ''}>EXPRESS CONVOY (250 Cr)</button>`
+                  : `<button class="btn btn-primary" data-action="summon-convoy" ${f.credits < 250 ? 'disabled' : ''}>EXPRESS FREIGHTER (250 Cr)</button>`
               }
             </div>
           </div>
@@ -511,7 +515,7 @@ export function renderTetraCorpOverlay(state: GameState): string {
 
         <div class="panel-section inset-box">
           <div class="section-header">
-            <span class="section-title">Commodity Exchange</span>
+            <span class="section-title">Commodity Exchange (Freighter Docking Required)</span>
             <span class="text-dim mono">TREASURY: ${f.credits.toLocaleString()} Cr</span>
           </div>
           <div style="overflow-x:auto;">
@@ -522,7 +526,7 @@ export function renderTetraCorpOverlay(state: GameState): string {
           </div>
         </div>
 
-        <div class="section-header"><span class="section-title">Blueprint Licensing (Requires Docked Convoy)</span></div>
+        <div class="section-header"><span class="section-title">Sci-Tek Blueprint Licensing (Available Anytime)</span></div>
         <div class="cards-grid">${bpCards}</div>
 
         <div class="section-header"><span class="section-title">Sector Command Advisors</span></div>
@@ -815,6 +819,7 @@ export function renderLogAndSettingsOverlay(state: GameState): string {
             <button class="btn btn-sm ${state.settings.showVelocityVectors ? 'btn-active' : ''}" data-action="toggle-setting" data-key="showVelocityVectors">DRIFT VECTORS: ${state.settings.showVelocityVectors ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm ${soundEngine.isAmbientEnabled() ? 'btn-active' : ''}" data-action="toggle-ambient">DEEP-SPACE DRONE: ${soundEngine.isAmbientEnabled() ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm btn-primary" data-action="open-saves">SAVE / LOAD MENU</button>
+            <button class="btn btn-sm btn-amber" data-action="open-help">FIELD MANUAL</button>
           </div>
         </div>
 
@@ -847,7 +852,10 @@ export function renderSaveLoadOverlay(state: GameState | null): string {
     <div class="overlay-screen" style="z-index:45;">
       <div class="overlay-header">
         <span class="overlay-title">SAVE / LOAD ARCHIVE</span>
-        <button class="btn btn-sm" data-action="close-saves">✕ CLOSE</button>
+        <div class="row" style="gap:6px;">
+          <button class="btn btn-sm btn-amber" data-action="open-help">MANUAL</button>
+          <button class="btn btn-sm" data-action="close-saves">✕ CLOSE</button>
+        </div>
       </div>
       <div class="overlay-body">
         ${
@@ -900,6 +908,90 @@ export function renderSaveLoadOverlay(state: GameState | null): string {
 }
 
 export function renderHelpOverlay(): string {
+  const oreTableRows = ORE_LIST.map((ore) => {
+    const o = ORES[ore];
+    return `<tr>
+      <td><strong style="color:${o.color}">${o.short}</strong> <span class="text-dim">${o.name}</span></td>
+      <td>${o.basePrice} Cr <span class="text-dim">(${o.minPrice}–${o.maxPrice})</span></td>
+      <td class="text-dim" style="white-space:normal;">${o.description}</td>
+    </tr>`;
+  }).join('');
+
+  const buildingRows = BUILDING_ORDER.map((id) => {
+    const b = BUILDINGS[id];
+    const req = b.requiresBlueprint ? ` • <span class="text-amber">BP: ${BLUEPRINTS[b.requiresBlueprint].name}</span>` : '';
+    return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+      <div class="row-between mono" style="font-size:12px;">
+        <strong style="color:${b.color}">${b.short} — ${b.name}</strong>
+        <span class="text-amber">${b.costCredits} Cr • ${b.powerDelta >= 0 ? '+' : ''}${b.powerDelta} MW • -${b.upkeepCredits} Cr/d</span>
+      </div>
+      <div class="text-dim" style="font-size:12px;margin-top:2px;">${b.description}${req}</div>
+    </div>`;
+  }).join('');
+
+  const warheadRows = (['standard', 'emp', 'cluster', 'nuclear'] as WarheadType[])
+    .map((id) => {
+      const w = WARHEADS[id];
+      return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+        <div class="row-between mono" style="font-size:12px;">
+          <strong style="color:${w.color}">${w.short} — ${w.name}</strong>
+          <span class="text-amber">${w.costCredits} Cr • DMG ${w.damage} • HP ${w.hp}</span>
+        </div>
+        <div class="text-dim" style="font-size:12px;margin-top:2px;">${w.description}</div>
+      </div>`;
+    })
+    .join('');
+
+  const shipRows = (['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[])
+    .map((id) => {
+      const s = SHIPS[id];
+      return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+        <div class="row-between mono" style="font-size:12px;">
+          <strong class="text-cyan">${s.short} — ${s.name}</strong>
+          <span class="text-amber">${s.costCredits} Cr • ATK ${s.attack} • SPD ${s.speed}</span>
+        </div>
+        <div class="text-dim" style="font-size:12px;margin-top:2px;">${s.description}</div>
+      </div>`;
+    })
+    .join('');
+
+  const advisorRows = (Object.keys(ADVISORS) as AdvisorId[])
+    .map((id) => {
+      const a = ADVISORS[id];
+      return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+        <div class="row-between mono" style="font-size:12px;">
+          <strong style="color:${a.color}">${a.name} (${a.role})</strong>
+          <span class="text-amber">${a.hireCost} Cr • -${a.upkeepPerDay} Cr/d</span>
+        </div>
+        <div class="text-dim" style="font-size:12px;margin-top:2px;">${a.bonusText}</div>
+      </div>`;
+    })
+    .join('');
+
+  const spyRows = (Object.keys(ESPIONAGE_OPS) as EspionageOpType[])
+    .map((id) => {
+      const op = ESPIONAGE_OPS[id];
+      return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+        <div class="row-between mono" style="font-size:12px;">
+          <strong class="text-cyan">${op.name}</strong>
+          <span class="text-amber">${op.costCredits} Cr • Base ${Math.round(op.baseSuccess * 100)}%</span>
+        </div>
+        <div class="text-dim" style="font-size:12px;margin-top:2px;">${op.description}</div>
+      </div>`;
+    })
+    .join('');
+
+  const factionRows = AI_FACTION_IDS.map((fid) => {
+    const t = FACTION_TEMPLATES[fid];
+    return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+      <div class="row-between mono" style="font-size:12px;">
+        <strong style="color:${t.color}">${t.name}</strong>
+        <span class="tag">${t.personality}</span>
+      </div>
+      <div class="text-dim" style="font-size:12px;margin-top:2px;">${t.bio}</div>
+    </div>`;
+  }).join('');
+
   return `
     <div class="overlay-screen" style="z-index:46;">
       <div class="overlay-header">
@@ -907,33 +999,104 @@ export function renderHelpOverlay(): string {
         <button class="btn btn-sm" data-action="close-help">✕ CLOSE</button>
       </div>
       <div class="overlay-body">
-        <div class="cards-grid">
-          <div class="panel-section steel-panel">
-            <div class="section-header"><span class="section-title">1. Colony Economy</span></div>
-            <div class="text-dim" style="line-height:1.45;">
-              Enter any owned asteroid to build on its isometric grid. Place <strong>Ore Mines</strong> directly on glowing mineral veins for <strong>2× extraction</strong>. Keep <strong>Power</strong> and <strong>Food</strong> positive to grow population and tax revenue.
-            </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header">
+            <span class="section-title">1. Mission &amp; Victory Conditions</span>
+            <span class="tag tag-amber">TIME: 4s = 1 DAY (AT 1×)</span>
           </div>
-          <div class="panel-section steel-panel">
-            <div class="section-header"><span class="section-title">2. TetraCorp Supply Convoy</span></div>
-            <div class="text-dim" style="line-height:1.45;">
-              Every ~72 seconds a TetraCorp supply freighter docks. Sell mined ores at live market prices, license advanced <strong>Blueprints</strong> (Fusion, Shields, Nukes, Thrusters), and hire sector <strong>Advisors</strong>.
-            </div>
-          </div>
-          <div class="panel-section steel-panel">
-            <div class="section-header"><span class="section-title">3. Missiles, Fleets & Engines</span></div>
-            <div class="text-dim" style="line-height:1.45;">
-              Fabricate HE, EMP, Cluster, or Nuclear warheads in <strong>Missile Silos</strong> and launch across drifting rocks. Build <strong>Shipyards</strong> for Scouts, Colony Transports, Interceptors, and Frigates. Mount a <strong>Mass-Driver Engine</strong> to steer an asteroid—or smash it into an enemy!
-            </div>
-          </div>
-          <div class="panel-section steel-panel">
-            <div class="section-header"><span class="section-title">4. Touch & Keyboard Controls</span></div>
-            <div class="text-dim mono" style="line-height:1.5;font-size:12px;">
-              <strong>iPhone / Touch:</strong> Drag to pan • Pinch to zoom • Tap asteroid/tile to select or build.<br/>
-              <strong>Desktop Keys:</strong> Space = Pause • 1/2/3 = Speed • M = Sector • C = Colony • F5 = Quick-Save • F9 = Quick-Load • Esc = Cancel.
-            </div>
+          <div class="text-dim" style="line-height:1.5;font-size:13px;">
+            You are TetraCorp's Sector Governor in a contested belt of drifting asteroids. Win the campaign via either charter milestone:
+            <ul style="margin:6px 0 0 18px;padding:0;display:flex;flex-direction:column;gap:4px;">
+              <li><strong class="text-green">Corporate Quota Victory:</strong> Reach the sector charter target (<strong>Cumulative Ore Sales + Current Credits</strong> — shown in the TRADE terminal).</li>
+              <li><strong class="text-cyan">Sector Hegemony Victory:</strong> Every surviving alien faction is either <strong>Eliminated</strong> or bound to you in a <strong>Full Sector Alliance</strong>.</li>
+              <li><strong class="text-red">Defeat:</strong> All of your colonies are destroyed/captured with no Colony Transports in flight.</li>
+            </ul>
           </div>
         </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">2. Colony Economy, Power, Food &amp; Morale</span></div>
+          <div class="text-dim" style="line-height:1.5;font-size:13px;">
+            <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
+              <li><strong>Power (MW):</strong> Command Hubs, Solar Collectors (+22 MW), and Fusion Reactors (+75 MW) supply power. If consumption exceeds production (red MW), the colony enters <strong>brownout</strong>—mining, shipyards, and silos slow down dramatically and Aegis Shields stop recharging.</li>
+              <li><strong>Food &amp; Population:</strong> Habitat Domes raise maximum population; Hydroponics Bays provide food. While <code>Food ≥ Population</code>, colonists grow daily and generate <strong>tax credits</strong> (scaled by Morale). If Food falls short, colonists starve and Morale drops.</li>
+              <li><strong>Upkeep &amp; Net Income:</strong> Every completed building and hired Advisor deducts daily credits. Trade Pacts (+22 Cr/d) and Alliances (+35 Cr/d) add passive daily revenue.</li>
+              <li><strong>Power Standby &amp; Salvage:</strong> Tap any structure on the isometric grid to <strong>Repair</strong> battle damage, toggle <strong>Power Off</strong> during brownouts, or <strong>Demolish</strong> (refunds 40% credit cost). Command Hubs cannot be demolished.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">3. Geology, Ore Veins &amp; Minerals</span></div>
+          <div class="text-dim" style="line-height:1.45;font-size:13px;">
+            Every asteroid has a rock composition (<em>Metallic, Silicate, Carbon-Ice, Volcanic, or Crystalline</em>) determining its ore richness and total underground reserves. Send a <strong>Scout Probe</strong> to scan unclaimed rocks before colonizing. On the isometric surface, <strong>glowing crystal tiles</strong> mark exposed mineral veins (shown as <code>(2v)</code> in the Minerals panel): placing an <strong>Auto Ore Mine</strong> directly on a vein gives <strong>2.15× extraction</strong> for that ore! <strong>Ore Refineries</strong> boost all mines on the asteroid by +45% each (up to 2×).
+          </div>
+          <div style="overflow-x:auto;margin-top:4px;">
+            <table class="market-table">
+              <thead><tr><th>Ore</th><th>Value</th><th>Primary Use</th></tr></thead>
+              <tbody>${oreTableRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">4. TetraCorp Freighter, Sci-Tek Blueprints &amp; Advisors</span></div>
+          <div class="text-dim" style="line-height:1.5;font-size:13px;">
+            <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
+              <li><strong>Ore Freighter Schedule:</strong> A scheduled TetraCorp Ore Freighter arrives every <strong>60 game days (240s at 1×)</strong> and stays docked for <strong>12 days (48s)</strong>. First arrival is ~22 days into a campaign. Market prices shift (<code>▲</code>/<code>▼</code>) each time the freighter departs—hold high-value ores for peak prices, or summon an <strong>Express Freighter (250 Cr)</strong> in a cash crunch.</li>
+              <li><strong>Price &amp; Speed Boosts:</strong> Each <strong>TetraCorp Relay</strong> speeds up convoys by +15% and raises ore sell prices by +8%. Trade Pacts and Alliances add +6% each.</li>
+              <li><strong>Sci-Tek Blueprints (Available Anytime):</strong> Unlike ore sales, advanced blueprints can be licensed from Sci-Tek HQ <strong>at any time</strong>—no docked freighter required. Once licensed, they unlock across all your colonies permanently.</li>
+            </ul>
+          </div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Sector Advisors</span></div>
+          <div class="col">${advisorRows}</div>
+        </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">5. Colony Structures Reference</span></div>
+          <div class="col">${buildingRows}</div>
+        </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">6. Fleets, Missiles, Defenses &amp; Asteroid Engines</span></div>
+          <div class="text-dim" style="line-height:1.5;font-size:13px;">
+            <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
+              <li><strong>Point-Defense &amp; Shields:</strong> Operational <strong>Point-Defense Lasers</strong> automatically shoot down incoming missiles in range and defend against raiding fleets. <strong>Aegis Shield Generators</strong> project a rechargeable barrier that absorbs damage before buildings take hits. <strong>EMP</strong> temporarily strips shields and disables lasers/power!</li>
+              <li><strong>Capturing vs Destroying Colonies:</strong> Winning a fleet raid overwhelms defenses and <strong>captures the enemy asteroid intact</strong>. Destroying an enemy's Command Hub via missiles or kinetic collisions wipes out the colony completely.</li>
+              <li><strong>Mass-Driver Asteroid Engines:</strong> License Mass-Driver Thrusters and build an Engine to steer your entire asteroid across the Sector Map. You can pull rich colonies closer together—or <strong>ram an asteroid at high velocity into a rival colony</strong> for massive kinetic shockwave damage and terrain cratering!</li>
+            </ul>
+          </div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Starship Classes (Orbital Shipyard)</span></div>
+          <div class="col">${shipRows}</div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Missile Warheads (Missile Silo)</span></div>
+          <div class="col">${warheadRows}</div>
+        </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">7. Alien Factions, Diplomacy &amp; Espionage</span></div>
+          <div class="text-dim" style="line-height:1.5;font-size:13px;">
+            <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
+              <li><strong>Diplomatic Envoys &amp; Deliberation:</strong> Tapping any diplomatic action opens a <strong>Proposal Confirmation</strong> screen detailing real council decision factors (relations, species doctrine, military deterrence ratio, border proximity, prior treaties, war exhaustion) and estimated acceptance odds. Dispatched envoys take <strong>3–5 game days</strong> to deliberate before replying in your <strong>Subspace Comms Inbox</strong>.</li>
+              <li><strong>Treaty Progression &amp; Cooldowns:</strong> Trade Pacts build trust toward Non-Aggression Pacts, which unlock Full Sector Alliances. Active treaties cannot be spammed, Diplomatic Aid has a 25-day cooldown, rejected proposals incur a council recess, and escrowed Peace reparations are <strong>100% refunded</strong> if rejected.</li>
+              <li><strong>Espionage &amp; Counter-Intel:</strong> Anyone can run <em>Deep Telemetry Tap (Recon)</em>; offensive covert ops require a <strong>Subspace Intel Array</strong>. Building an Intel Array on your own colonies also helps thwart enemy Vexari saboteurs.</li>
+            </ul>
+          </div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Rival Alien Powers</span></div>
+          <div class="col">${factionRows}</div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Covert Espionage Operations</span></div>
+          <div class="col">${spyRows}</div>
+        </div>
+
+        <div class="panel-section steel-panel">
+          <div class="section-header"><span class="section-title">8. Controls, Auto-Pause &amp; Saving</span></div>
+          <div class="text-dim mono" style="line-height:1.55;font-size:12px;">
+            <strong>iPhone / Touch:</strong> Single-finger drag to pan • Two-finger pinch to zoom (or + / − / FIT) • Tap asteroid to inspect Minerals &amp; Orders • In Colony View, scroll the build strip &amp; tap any tile to construct, or tap <strong>ORES</strong> to check mineral veins.<br/><br/>
+            <strong>Desktop Hotkeys:</strong> <code>Space</code> Pause • <code>1 / 2 / 3</code> Speed (1×/2×/4×) • <code>M</code> Sector Map • <code>C</code> Colony Surface • <code>WASD</code>/Arrows Pan • <code>F5</code> Quick-Save • <code>F9</code> Quick-Load • <code>Esc</code> Cancel Mode.<br/><br/>
+            <strong>Saving &amp; Cross-Device Transfer:</strong> The game autosaves every 40 days plus supports 5 manual browser slots. Open <strong>SAVE → EXPORT .JSON</strong> to save a portable file to iCloud Drive/Files and <strong>IMPORT .JSON</strong> on any other device.
+          </div>
+        </div>
+
       </div>
     </div>
   `;
