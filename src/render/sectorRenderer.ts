@@ -149,7 +149,8 @@ export function renderSectorMap(
   camera: Camera2D,
   selectedAsteroidId: string | null,
   targetMode: TargetModeOverlay | null,
-  nowSec: number
+  nowSec: number,
+  highlightAsteroidId: string | null = null
 ): void {
   // Deep space background
   ctx.fillStyle = '#070b10';
@@ -330,6 +331,29 @@ export function renderSectorMap(
         ctx.lineWidth = 1.8;
         ctx.stroke();
       }
+    }
+
+    // Demo / training drill target beacon
+    if (highlightAsteroidId && ast.id === highlightAsteroidId) {
+      const pulse = 0.5 + 0.5 * Math.sin(nowSec * 6.5);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(ast.x, ast.y, ast.radius + 16 + pulse * 8, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(240, 168, 48, ${0.55 + pulse * 0.45})`;
+      ctx.lineWidth = 2.6;
+      ctx.setLineDash([7, 4]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = '700 10px "Share Tech Mono", monospace';
+      ctx.textAlign = 'center';
+      const tag = '▼ DRILL TARGET';
+      const tw = ctx.measureText(tag).width + 8;
+      const ty = ast.y - ast.radius - 16 - pulse * 3;
+      ctx.fillStyle = 'rgba(34, 22, 6, 0.9)';
+      ctx.fillRect(ast.x - tw / 2, ty - 10, tw, 13);
+      ctx.fillStyle = '#fde047';
+      ctx.fillText(tag, ast.x, ty);
+      ctx.restore();
     }
 
     // Label beneath asteroid

@@ -321,6 +321,40 @@ export interface GameState {
   // Deterministic ID counter
   nextEntityId: number;
   lastAutosaveDay: number;
+  // Isolated training demo flag
+  isDemoMode?: boolean;
+}
+
+export type DemoId =
+  | 'colony_mining'
+  | 'colony_crisis'
+  | 'scout_colonize'
+  | 'tetracorp_economy'
+  | 'fleet_management'
+  | 'fleet_assault'
+  | 'missile_warfare'
+  | 'missile_defense'
+  | 'fleet_defense'
+  | 'diplomacy_espionage'
+  | 'asteroid_engines';
+
+export interface DemoTaskStatus {
+  id: string;
+  label: string;
+  done: boolean;
+}
+
+export interface ActiveDemoSession {
+  demoId: DemoId;
+  briefingOpen: boolean;
+  collapsed: boolean;
+  status: 'playing' | 'completed' | 'failed';
+  failReason?: string;
+  primaryAsteroidId: string;
+  secondaryAsteroidId?: string;
+  targetAsteroidId?: string;
+  flags: Record<string, boolean>;
+  initialCounts: Record<string, number>;
 }
 
 export interface SaveSlotMeta {

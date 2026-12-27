@@ -228,3 +228,40 @@ export function triggerSaveDownload(state: GameState): void {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+const COMPLETED_DEMOS_KEY = 'free_allegiance_completed_demos_v1';
+
+export function getCompletedDemos(storage: StorageLike | null = getDefaultStorage()): string[] {
+  if (!storage) return [];
+  try {
+    const raw = storage.getItem(COMPLETED_DEMOS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+export function markDemoCompleted(
+  demoId: string,
+  storage: StorageLike | null = getDefaultStorage()
+): string[] {
+  const current = getCompletedDemos(storage);
+  if (!current.includes(demoId)) {
+    current.push(demoId);
+    if (storage) {
+      try {
+        storage.setItem(COMPLETED_DEMOS_KEY, JSON.stringify(current));
+      } catch {
+        // ignore quota errors
+      }
+    }
+  }
+  return current;
+}
+
+export function resetCompletedDemos(storage: StorageLike | null = getDefaultStorage()): void {
+  if (!storage) return;
+  storage.removeItem(COMPLETED_DEMOS_KEY);
+}

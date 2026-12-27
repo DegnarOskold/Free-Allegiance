@@ -30,9 +30,16 @@ import {
   deleteSaveSlot,
   importSaveFromJson,
   loadGameFromSlot,
+  markDemoCompleted,
   saveGameToSlot,
   triggerSaveDownload,
 } from '../engine/saveSystem';
+import {
+  createDemoScenario,
+  evaluateDemoSession,
+  getDemoDef,
+  type DemoEvalResult,
+} from '../engine/demos';
 import { tickGame } from '../engine/simulation';
 import {
   renderColonySurface,
@@ -51,6 +58,9 @@ import {
   renderAsteroidInspector,
   renderAsteroidMineralsPanel,
   renderColonySidebar,
+  renderDemoBriefingModal,
+  renderDemoHudBar,
+  renderDemoOutcomeModal,
   renderDiplomacyOverlay,
   renderDiplomaticProposalModal,
   renderFleetsOverlay,
@@ -61,12 +71,15 @@ import {
   renderSelectedBuildingCard,
   renderTetraCorpOverlay,
   renderTitleScreen,
+  renderTrainingHubOverlay,
 } from './overlays';
 import type {
+  ActiveDemoSession,
   AdvisorId,
   Asteroid,
   BlueprintId,
   BuildingType,
+  DemoId,
   Difficulty,
   DiplomaticActionType,
   EspionageOpType,
@@ -97,6 +110,7 @@ interface ToastMessage {
 export class GameApp {
   private root: HTMLElement;
   private state: GameState | null = null;
+  private savedCampaignState: GameState | null = null;
 
   // Title menu selections
   private newDifficulty: Difficulty = 'commander';
@@ -106,6 +120,9 @@ export class GameApp {
   private activeTab: ActiveTab = 'sector';
   private showSavesModal = false;
   private showHelpModal = false;
+  private showTrainingHub = false;
+  private activeDemo: ActiveDemoSession | null = null;
+  private lastDemoEval: DemoEvalResult | null = null;
   private pendingDiploModal: { factionId: FactionId; action: DiplomaticActionType } | null = null;
   private selectedAsteroidId: string | null = null;
   private colonyAsteroidId: string | null = null;
@@ -140,6 +157,7 @@ export class GameApp {
   private lastOverlaySignature = '';
   private lastMobileDrawerSig = '';
   private lastSidePanelSig = '';
+  private lastDemoHudSig = '';
 
   constructor(root: HTMLElement) {
     this.root = root;
@@ -162,6 +180,7 @@ export class GameApp {
     this.root.innerHTML = `
       <div class="hud-shell">
         <header id="top-bar" class="top-bar"></header>
+        <div id="demo-hud-root"></div>
         <div class="workspace">
           <main class="stage-wrap" id="stage-wrap">
             <canvas id="game-canvas" class="game-canvas"></canvas>
@@ -175,10 +194,10 @@ export class GameApp {
             <div id="toast-stack" class="toast-stack"></div>
           </main>
           <aside id="side-panel" class="side-panel steel-panel"></aside>
+          <div id="overlay-root"></div>
         </div>
         <section id="mobile-drawer" class="mobile-drawer"></section>
         <nav id="mobile-bottom-nav" class="mobile-bottom-nav"></nav>
-        <div id="overlay-root"></div>
         <div id="modal-root"></div>
       </div>
     `;
@@ -253,10 +272,18 @@ export class GameApp {
     // Desktop keyboard shortcuts
     window.addEventListener('keydown', (ev) => {
       this.keysDown.add(ev.key.toLowerCase());
-      if (!this.state || this.showSavesModal || this.showHelpModal || this.pendingDiploModal) {
+      if (
+        !this.state ||
+        this.showSavesModal ||
+        this.showHelpModal ||
+        this.showTrainingHub ||
+        this.pendingDiploModal ||
+        this.activeDemo?.briefingOpen
+      ) {
         if (ev.key === 'Escape') {
           this.showSavesModal = false;
           this.showHelpModal = false;
+          this.showTrainingHub = false;
           this.pendingDiploModal = null;
           this.renderModals();
         }
@@ -289,10 +316,18 @@ export class GameApp {
         }
       } else if (ev.key === 'F5') {
         ev.preventDefault();
+        if (this.state.isDemoMode) {
+          this.pushToast('Training Mode', 'Campaign saves are disabled during training drills.', 'info');
+          return;
+        }
         const res = saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
         this.pushToast('Quick-Save', res.message, res.ok ? 'success' : 'warning');
       } else if (ev.key === 'F9') {
         ev.preventDefault();
+        if (this.state.isDemoMode) {
+          this.pushToast('Training Mode', 'Exit the drill to load a saved campaign.', 'info');
+          return;
+        }
         this.loadSlot(AUTOSAVE_SLOT);
       }
     });
@@ -443,10 +478,19 @@ export class GameApp {
                 ? { scout: 1 }
                 : mission === 'colonize'
                   ? { colony_ship: 1, interceptor: Math.min(1, from.stationedShips.interceptor) }
-                  : {
-                      interceptor: from.stationedShips.interceptor,
-                      frigate: from.stationedShips.frigate,
-                    };
+                  : mission === 'reinforce'
+                    ? {
+                        interceptor: from.stationedShips.interceptor,
+                        frigate: from.stationedShips.frigate,
+                        scout:
+                          from.stationedShips.interceptor + from.stationedShips.frigate === 0
+                            ? from.stationedShips.scout
+                            : 0,
+                      }
+                    : {
+                        interceptor: from.stationedShips.interceptor,
+                        frigate: from.stationedShips.frigate,
+                      };
             const res = dispatchFleet(this.state, from.id, hit.id, mission, ships, 'player');
             this.notifyCommand(res);
           }
@@ -537,15 +581,104 @@ export class GameApp {
         soundEngine.play('click');
         this.renderModals();
         return;
+      case 'open-training-hub':
+        if (this.state && !this.state.isDemoMode) {
+          this.savedCampaignState = this.state;
+          this.state.speed = 0;
+          saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
+        }
+        this.showTrainingHub = true;
+        this.showHelpModal = false;
+        this.showSavesModal = false;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'close-training-hub':
+        this.showTrainingHub = false;
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      case 'return-to-campaign':
+        if (this.savedCampaignState) {
+          this.state = this.savedCampaignState;
+          this.savedCampaignState = null;
+          this.activeDemo = null;
+          this.lastDemoEval = null;
+          this.showTrainingHub = false;
+          this.buildMode = null;
+          this.targetMode = null;
+          const home = getFactionColonies(this.state, 'player')[0] ?? this.state.asteroids[0];
+          this.selectedAsteroidId = home?.id ?? null;
+          this.colonyAsteroidId = home?.id ?? null;
+          this.activeTab = 'sector';
+          this.resetSectorCamera();
+          soundEngine.play('click');
+          this.renderAllUi(true);
+        } else {
+          this.showTrainingHub = false;
+          this.renderAllUi(true);
+        }
+        return;
+      case 'start-demo':
+        if (el.dataset.demo) {
+          this.startDemo(el.dataset.demo as DemoId);
+        }
+        return;
+      case 'begin-demo-drill':
+        if (this.activeDemo && this.state) {
+          this.activeDemo.briefingOpen = false;
+          this.state.speed = 1;
+          soundEngine.play('click');
+          this.renderAllUi(true);
+        }
+        return;
+      case 'demo-open-briefing':
+        if (this.activeDemo && this.state) {
+          this.state.speed = 0;
+          this.activeDemo.briefingOpen = true;
+          soundEngine.play('click');
+          this.renderAllUi(true);
+        }
+        return;
+      case 'demo-toggle-collapse':
+        if (this.activeDemo) {
+          this.activeDemo.collapsed = !this.activeDemo.collapsed;
+          soundEngine.play('click');
+          this.renderDemoHud(true);
+        }
+        return;
+      case 'demo-locate':
+        this.locateActiveDemoTarget();
+        return;
+      case 'demo-reset':
+        if (this.activeDemo) {
+          this.startDemo(this.activeDemo.demoId);
+        }
+        return;
+      case 'exit-demo-to-hub':
+        this.activeDemo = null;
+        this.lastDemoEval = null;
+        this.targetMode = null;
+        this.buildMode = null;
+        this.pendingDiploModal = null;
+        this.state = this.savedCampaignState;
+        this.showTrainingHub = true;
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
       case 'open-import-file':
         this.fileInput.value = '';
         this.fileInput.click();
         return;
       case 'return-to-title':
-        if (this.state) {
+        if (this.state && !this.state.isDemoMode) {
           saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
         }
         this.state = null;
+        this.savedCampaignState = null;
+        this.activeDemo = null;
+        this.lastDemoEval = null;
+        this.showTrainingHub = false;
         this.showSavesModal = false;
         this.pendingDiploModal = null;
         this.targetMode = null;
@@ -721,7 +854,10 @@ export class GameApp {
           kind: 'fleet',
           fromAsteroidId: fromId,
           mission,
-          label: `Tap destination asteroid for ${mission.toUpperCase()} mission from ${from.name}`,
+          label:
+            mission === 'reinforce'
+              ? `Tap a friendly colony to transfer reinforcements from ${from.name}`
+              : `Tap destination asteroid for ${mission.toUpperCase()} mission from ${from.name}`,
         };
         soundEngine.play('click');
         this.renderAllUi(true);
@@ -815,6 +951,33 @@ export class GameApp {
         this.renderAllUi(true);
         return;
       }
+      case 'quick-reinforce': {
+        const targetId = el.dataset.id!;
+        const origin = getFactionColonies(this.state, 'player')
+          .filter((c) => c.id !== targetId && c.stationedShips.interceptor + c.stationedShips.frigate > 0)
+          .sort(
+            (a, b) =>
+              b.stationedShips.interceptor +
+              b.stationedShips.frigate * 3 -
+              (a.stationedShips.interceptor + a.stationedShips.frigate * 3)
+          )[0];
+        if (!origin) {
+          this.pushToast(
+            'No Reserve Ships',
+            'No other colony currently has stationed Interceptors or Frigates to transfer.',
+            'warning'
+          );
+          return;
+        }
+        this.notifyCommand(
+          dispatchFleet(this.state, origin.id, targetId, 'reinforce', {
+            interceptor: origin.stationedShips.interceptor,
+            frigate: origin.stationedShips.frigate,
+          })
+        );
+        this.renderAllUi(true);
+        return;
+      }
       case 'open-espionage-target':
         this.spyTargetAsteroidId = el.dataset.id ?? null;
         this.activeTab = 'diplomacy';
@@ -901,6 +1064,10 @@ export class GameApp {
         return;
       }
       case 'save-slot': {
+        if (this.state.isDemoMode) {
+          this.pushToast('Training Mode', 'Campaign saves are disabled during training drills.', 'info');
+          return;
+        }
         const res = saveGameToSlot(this.state, el.dataset.slot!);
         this.pushToast('Game Saved', res.message, res.ok ? 'success' : 'warning');
         if (res.ok) soundEngine.play('complete');
@@ -929,6 +1096,10 @@ export class GameApp {
   }
 
   private startNewCampaign(): void {
+    this.activeDemo = null;
+    this.lastDemoEval = null;
+    this.savedCampaignState = null;
+    this.showTrainingHub = false;
     this.state = createNewGame({
       difficulty: this.newDifficulty,
       sectorSize: this.newSectorSize,
@@ -948,6 +1119,158 @@ export class GameApp {
       'info'
     );
     this.renderAllUi(true);
+  }
+
+  private startDemo(demoId: DemoId): void {
+    const def = getDemoDef(demoId);
+    const { state, session } = createDemoScenario(demoId);
+    this.state = state;
+    this.activeDemo = session;
+    this.lastDemoEval = null;
+    this.showTrainingHub = false;
+    this.showSavesModal = false;
+    this.showHelpModal = false;
+    this.pendingDiploModal = null;
+    this.targetMode = null;
+    this.buildMode = null;
+    this.selectedTile = null;
+    this.spyTargetAsteroidId = session.targetAsteroidId ?? null;
+    this.selectedAsteroidId = session.primaryAsteroidId;
+    this.colonyAsteroidId = session.primaryAsteroidId;
+    this.activeTab = def.defaultTab;
+    this.mobileDrawerExpanded = true;
+    this.showMobileMinerals = true;
+    this.showMobileColonyOres = false;
+    this.lastDemoHudSig = '';
+
+    this.resetSectorCamera();
+    this.resetColonyCamera();
+    this.evaluateActiveDemo(false);
+    soundEngine.play('click');
+    this.renderAllUi(true);
+  }
+
+  private locateActiveDemoTarget(): void {
+    if (!this.state || !this.activeDemo) return;
+    this.evaluateActiveDemo(false);
+    const ev = this.lastDemoEval;
+    if (!ev) return;
+
+    const targetTab = ev.locateTab ?? getDemoDef(this.activeDemo.demoId).defaultTab;
+    if (targetTab === 'colony') {
+      const colId = ev.locateAsteroidId ?? this.activeDemo.primaryAsteroidId;
+      this.colonyAsteroidId = colId;
+      this.selectedAsteroidId = colId;
+      this.activeTab = 'colony';
+      this.targetMode = null;
+      this.resetColonyCamera();
+    } else if (targetTab === 'sector') {
+      this.activeTab = 'sector';
+      const astId = ev.locateAsteroidId ?? ev.highlightAsteroidId ?? this.activeDemo.primaryAsteroidId;
+      const ast = this.state.asteroids.find((a) => a.id === astId);
+      if (ast) {
+        this.selectedAsteroidId = ast.id;
+        this.sectorCam.x = ast.x;
+        this.sectorCam.y = ast.y;
+        this.sectorCam.zoom = Math.max(0.68, this.sectorCam.zoom);
+        this.mobileDrawerExpanded = true;
+      }
+    } else {
+      this.activeTab = targetTab;
+      this.targetMode = null;
+      if (ev.locateAsteroidId) {
+        this.selectedAsteroidId = ev.locateAsteroidId;
+        this.spyTargetAsteroidId = ev.locateAsteroidId;
+      }
+    }
+
+    soundEngine.play('click');
+    this.renderAllUi(true);
+  }
+
+  private evaluateActiveDemo(triggerModalOnTransition = true): void {
+    if (!this.state || !this.activeDemo) {
+      this.lastDemoEval = null;
+      return;
+    }
+
+    const prevStatus = this.activeDemo.status;
+    const evalRes = evaluateDemoSession(this.state, this.activeDemo, {
+      activeTab: this.activeTab,
+      selectedAsteroidId: this.selectedAsteroidId,
+      colonyAsteroidId: this.colonyAsteroidId,
+    });
+    this.lastDemoEval = evalRes;
+
+    if (!this.activeDemo.briefingOpen && prevStatus === 'playing') {
+      if (evalRes.status === 'completed') {
+        this.activeDemo.status = 'completed';
+        this.state.speed = 0;
+        markDemoCompleted(this.activeDemo.demoId);
+        soundEngine.play('complete');
+        if (triggerModalOnTransition) {
+          this.renderDemoHud(true);
+          this.renderTopBar();
+          this.renderModals();
+        }
+      } else if (evalRes.status === 'failed') {
+        this.activeDemo.status = 'failed';
+        this.activeDemo.failReason = evalRes.failReason;
+        this.state.speed = 0;
+        soundEngine.play('alert');
+        if (triggerModalOnTransition) {
+          this.renderDemoHud(true);
+          this.renderTopBar();
+          this.renderModals();
+        }
+      }
+    }
+  }
+
+  private renderDemoHud(force = false): void {
+    const el = this.root.querySelector('#demo-hud-root') as HTMLElement | null;
+    if (!el) return;
+    if (!this.activeDemo || !this.state || !this.lastDemoEval) {
+      if (this.lastDemoHudSig !== '') {
+        el.innerHTML = '';
+        this.lastDemoHudSig = '';
+      }
+      return;
+    }
+
+    const sig = `${this.activeDemo.demoId}:${this.activeDemo.collapsed}:${this.activeDemo.status}:${this.lastDemoEval.tasks.map((t) => (t.done ? '1' : '0')).join('')}`;
+    if (!force && sig === this.lastDemoHudSig) return;
+    this.lastDemoHudSig = sig;
+
+    const def = getDemoDef(this.activeDemo.demoId);
+    el.innerHTML = renderDemoHudBar(def, this.activeDemo, this.lastDemoEval);
+  }
+
+  private applyDemoHighlights(): void {
+    this.root.querySelectorAll('.tutorial-highlight').forEach((node) => {
+      node.classList.remove('tutorial-highlight');
+    });
+
+    if (
+      !this.activeDemo ||
+      !this.state ||
+      this.activeDemo.briefingOpen ||
+      this.activeDemo.status !== 'playing' ||
+      this.showTrainingHub ||
+      this.showHelpModal ||
+      this.showSavesModal ||
+      this.pendingDiploModal
+    ) {
+      return;
+    }
+
+    const selector = this.lastDemoEval?.highlightSelector;
+    if (!selector) return;
+
+    this.root.querySelectorAll<HTMLElement>(selector).forEach((node) => {
+      if ((node as HTMLButtonElement).disabled) return;
+      node.classList.add('tutorial-highlight');
+    });
   }
 
   private loadSlot(slotKey: string): void {
@@ -976,6 +1299,10 @@ export class GameApp {
   }
 
   private activateLoadedState(loaded: GameState, msg: string): void {
+    this.activeDemo = null;
+    this.lastDemoEval = null;
+    this.savedCampaignState = null;
+    this.showTrainingHub = false;
     this.state = loaded;
     const home = getFactionColonies(loaded, 'player')[0] ?? loaded.asteroids[0];
     this.selectedAsteroidId = home?.id ?? null;
@@ -1048,8 +1375,19 @@ export class GameApp {
   private resetSectorCamera(): void {
     if (!this.state || !this.canvas) return;
     const rect = this.canvas.getBoundingClientRect();
-    const fitX = (rect.width - 40) / this.state.sectorWidth;
-    const fitY = (rect.height - 40) / this.state.sectorHeight;
+    const fitX = (Math.max(200, rect.width) - 36) / this.state.sectorWidth;
+    const fitY = (Math.max(200, rect.height) - 36) / this.state.sectorHeight;
+
+    if (this.state.isDemoMode) {
+      // Compact training sectors fit cleanly in view on both iPhone 17 and Desktop
+      this.sectorCam = {
+        x: this.state.sectorWidth / 2,
+        y: this.state.sectorHeight / 2,
+        zoom: Math.max(0.36, Math.min(1.0, Math.min(fitX, fitY))),
+      };
+      return;
+    }
+
     const home = getFactionColonies(this.state, 'player')[0];
     if (window.innerWidth < 860 && home) {
       // On iPhone, frame around home colony nicely so asteroids are easy to tap
@@ -1144,7 +1482,7 @@ export class GameApp {
         const top = this.state.alerts[0];
         this.pushToast(top.title, top.detail, top.severity);
       }
-      if (tickRes.autosaveDue) {
+      if (tickRes.autosaveDue && !this.state.isDemoMode) {
         saveGameToSlot(this.state, AUTOSAVE_SLOT, 'Autosave');
       }
 
@@ -1154,6 +1492,10 @@ export class GameApp {
       // Throttled HUD refresh (~4Hz)
       if (nowMs - this.lastHudRefreshMs >= 260) {
         this.lastHudRefreshMs = nowMs;
+        if (this.activeDemo) {
+          this.evaluateActiveDemo(true);
+          this.renderDemoHud(false);
+        }
         this.renderTopBar();
         this.renderStageControls();
         this.renderSidePanel();
@@ -1161,6 +1503,7 @@ export class GameApp {
         this.renderMobileBottomNav();
         this.renderOverlay(false);
         this.renderOutcomeIfNeeded();
+        this.applyDemoHighlights();
       }
     }
 
@@ -1183,6 +1526,11 @@ export class GameApp {
     this.ctx.save();
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    const demoActiveHighlight =
+      this.activeDemo && !this.activeDemo.briefingOpen && this.activeDemo.status === 'playing'
+        ? this.lastDemoEval
+        : null;
+
     if (this.activeTab === 'colony') {
       const ast = this.getActiveColony();
       if (ast) {
@@ -1196,7 +1544,8 @@ export class GameApp {
           this.selectedTile,
           this.hoverTile,
           this.buildMode,
-          nowSec
+          nowSec,
+          demoActiveHighlight?.highlightTiles ?? []
         );
       }
     } else {
@@ -1208,7 +1557,8 @@ export class GameApp {
         this.sectorCam,
         this.selectedAsteroidId,
         this.targetMode,
-        nowSec
+        nowSec,
+        demoActiveHighlight?.highlightAsteroidId ?? null
       );
     }
 
@@ -1216,7 +1566,9 @@ export class GameApp {
   }
 
   private renderAllUi(forceOverlay = false): void {
+    this.evaluateActiveDemo(true);
     this.renderTopBar();
+    this.renderDemoHud(forceOverlay);
     this.renderStageControls();
     this.renderTargetBanner();
     this.renderSidePanel(forceOverlay);
@@ -1225,6 +1577,7 @@ export class GameApp {
     this.renderOverlay(forceOverlay);
     this.renderModals();
     this.renderToasts();
+    this.applyDemoHighlights();
   }
 
   private renderTopBar(): void {
@@ -1243,7 +1596,7 @@ export class GameApp {
 
     el.innerHTML = `
       <div class="brand-block">
-        <span class="brand-title">FREE ALLEGIANCE</span>
+        <span class="brand-title">${s.isDemoMode ? 'TRAINING SIM' : 'FREE ALLEGIANCE'}</span>
         <div class="desktop-nav">
           <button class="btn nav-tab ${this.activeTab === 'sector' ? 'btn-active' : ''}" data-action="open-tab" data-tab="sector">SECTOR</button>
           <button class="btn nav-tab ${this.activeTab === 'colony' ? 'btn-active' : ''}" data-action="open-tab" data-tab="colony">COLONY</button>
@@ -1277,7 +1630,11 @@ export class GameApp {
         </div>
 
         <button class="btn speed-btn" data-action="toggle-mute" aria-label="Toggle Audio">${muted ? '🔇' : '🔊'}</button>
-        <button class="btn speed-btn btn-primary" data-action="open-saves" aria-label="Save or Load">SAVE</button>
+        ${
+          s.isDemoMode
+            ? `<button class="btn speed-btn btn-primary" data-action="exit-demo-to-hub" aria-label="Training Hub">DRILLS</button>`
+            : `<button class="btn speed-btn btn-primary" data-action="open-saves" aria-label="Save or Load">SAVE</button>`
+        }
         <button class="btn speed-btn desktop-only" data-action="open-help" aria-label="Manual">?</button>
       </div>
     `;
@@ -1286,6 +1643,11 @@ export class GameApp {
   private renderStageControls(): void {
     const el = this.root.querySelector('#stage-top-left') as HTMLElement | null;
     if (!el || !this.state) return;
+
+    if (this.targetMode && this.activeTab === 'sector') {
+      el.innerHTML = '';
+      return;
+    }
 
     const colonies = getFactionColonies(this.state, 'player');
     const convoyDocked = this.state.market.convoyDockedTimer > 0;
@@ -1301,15 +1663,21 @@ export class GameApp {
         </div>
       `;
     } else {
+      const sectorBadge =
+        this.state.isDemoMode && this.activeDemo
+          ? `SIM #${getDemoDef(this.activeDemo.demoId).number}`
+          : this.state.sectorName;
       el.innerHTML = `
         <div class="stat-pill steel-panel">
-          <span class="stat-val">${escapeHtml(this.state.sectorName)}</span>
+          <span class="stat-val">${escapeHtml(sectorBadge)}</span>
           <span class="stat-label">${colonies.length} COL</span>
         </div>
         ${
           convoyDocked
             ? `<button class="btn btn-sm btn-green" data-action="open-tab" data-tab="tetracorp">CONVOY DOCKED (${Math.ceil(this.state.market.convoyDockedTimer)}s)</button>`
-            : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${Math.ceil(this.state.market.convoyTimer)}s</span></div>`
+            : this.state.isDemoMode
+              ? ''
+              : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${Math.ceil(this.state.market.convoyTimer)}s</span></div>`
         }
       `;
     }
@@ -1564,7 +1932,7 @@ export class GameApp {
   }
 
   private renderOutcomeIfNeeded(): void {
-    if (!this.state) return;
+    if (!this.state || this.state.isDemoMode) return;
     if (this.state.outcome.status !== 'playing') {
       this.renderModals();
     }
@@ -1580,8 +1948,21 @@ export class GameApp {
         difficulty: this.newDifficulty,
         sectorSize: this.newSectorSize,
       });
-    } else if (this.state.outcome.status !== 'playing') {
+    } else if (!this.state.isDemoMode && this.state.outcome.status !== 'playing') {
       html += renderOutcomeOverlay(this.state);
+    }
+
+    if (this.showTrainingHub) {
+      html += renderTrainingHubOverlay(this.savedCampaignState !== null);
+    }
+
+    if (this.activeDemo && this.state && this.lastDemoEval && !this.showTrainingHub) {
+      const def = getDemoDef(this.activeDemo.demoId);
+      if (this.activeDemo.briefingOpen) {
+        html += renderDemoBriefingModal(def, this.lastDemoEval);
+      } else if (this.activeDemo.status !== 'playing') {
+        html += renderDemoOutcomeModal(def, this.activeDemo);
+      }
     }
 
     if (this.state && this.pendingDiploModal) {

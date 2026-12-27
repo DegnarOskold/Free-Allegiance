@@ -906,10 +906,6 @@ body,
     max-width: calc(100% - 62px);
   }
 
-  .overlay-screen {
-    bottom: calc(55px + var(--safe-bottom));
-  }
-
   .overlay-header {
     padding: 10px 12px;
   }
@@ -932,9 +928,6 @@ body,
     min-height: 36px;
     flex-direction: row;
     gap: 4px;
-  }
-  .overlay-screen {
-    bottom: calc(46px + var(--safe-bottom));
   }
 }
 
@@ -979,3 +972,94 @@ body,
 .w-full {
   width: 100%;
 }
+
+/* Training Demo HUD Bar (docked cleanly below top-bar, never overlaps canvas or overlays) */
+#demo-hud-root {
+  flex-shrink: 0;
+  z-index: 32;
+}
+
+.demo-hud-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px calc(10px + var(--safe-right)) 7px calc(10px + var(--safe-left));
+  border-left: 3px solid var(--amber);
+  border-bottom: 1px solid var(--amber-dim);
+  background: linear-gradient(180deg, #1d232e 0%, #121821 100%);
+}
+
+.demo-hud-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px calc(10px + var(--safe-right)) 4px calc(10px + var(--safe-left));
+  border-left: 3px solid var(--amber);
+  border-bottom: 1px solid var(--border-steel);
+}
+
+.demo-task-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 12px;
+}
+
+.demo-task-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-dim);
+}
+
+.demo-task-item.current {
+  color: #fff3d6;
+  font-weight: 700;
+}
+
+.demo-task-item.done {
+  color: var(--green);
+  text-decoration: line-through;
+  opacity: 0.85;
+}
+
+@media (max-width: 859px) {
+  .demo-hud-bar {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+  .demo-hud-bar .btn-sm {
+    min-height: 28px;
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+  .demo-task-list {
+    flex-direction: column;
+    gap: 3px;
+  }
+  .demo-task-item {
+    font-size: 11px;
+  }
+}
+
+@keyframes tutorialPulse {
+  0%,
+  100% {
+    box-shadow:
+      0 0 0 2px rgba(240, 168, 48, 0.95),
+      0 0 12px rgba(240, 168, 48, 0.6);
+  }
+  50% {
+    box-shadow:
+      0 0 0 4px rgba(253, 224, 71, 0.55),
+      0 0 18px rgba(240, 168, 48, 0.95);
+  }
+}
+
+.tutorial-highlight {
+  animation: tutorialPulse 1.3s ease-in-out infinite !important;
+  border-color: #fde047 !important;
+}
+

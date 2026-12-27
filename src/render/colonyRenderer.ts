@@ -420,7 +420,8 @@ export function renderColonySurface(
   selectedTile: { x: number; y: number } | null,
   hoverTile: { x: number; y: number } | null,
   buildMode: BuildingType | null,
-  nowSec: number
+  nowSec: number,
+  highlightTiles: { x: number; y: number }[] = []
 ): void {
   // Deep-space star backdrop
   ctx.fillStyle = '#070b10';
@@ -593,6 +594,19 @@ export function renderColonySurface(
             asteroid.thrusterTarget !== null
           );
         }
+      }
+
+      // Demo / training tile beacon
+      if (highlightTiles.length > 0 && highlightTiles.some((ht) => ht.x === x && ht.y === y)) {
+        const pulse = 0.5 + 0.5 * Math.sin(nowSec * 7);
+        ctx.save();
+        drawIsoDiamond(ctx, cx, cy, tw, th);
+        ctx.fillStyle = `rgba(240, 168, 48, ${0.14 + pulse * 0.2})`;
+        ctx.fill();
+        ctx.strokeStyle = '#fde047';
+        ctx.lineWidth = 2.4;
+        ctx.stroke();
+        ctx.restore();
       }
     }
   }

@@ -535,6 +535,9 @@ export function dispatchFleet(
   if (mission === 'colonize' && target.owner !== null) {
     return { ok: false, message: `${target.name} is already claimed!` };
   }
+  if (mission === 'reinforce' && target.owner !== factionId) {
+    return { ok: false, message: 'Reinforce missions must target one of your own colonies.' };
+  }
 
   let minSpeed = 999;
   let totalHp = 0;
@@ -1385,8 +1388,8 @@ export function executeEspionage(
   const detectReduction = hasAdvisor(state, 'spymaster') ? 0.65 : 1.0;
   const detectProb = Math.min(0.92, (def.detectChance + (enemyHasCounterIntel ? 0.2 : 0)) * detectReduction);
 
-  const succeeded = Math.random() < successProb;
-  const detected = Math.random() < detectProb;
+  const succeeded = state.isDemoMode ? true : Math.random() < successProb;
+  const detected = state.isDemoMode ? false : Math.random() < detectProb;
 
   let outcomeText = '';
   if (succeeded) {

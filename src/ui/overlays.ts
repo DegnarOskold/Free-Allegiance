@@ -22,12 +22,21 @@ import {
 import {
   AUTOSAVE_SLOT,
   MANUAL_SLOTS,
+  getCompletedDemos,
   getMostRecentSaveSlot,
   listSaveSlots,
 } from '../engine/saveSystem';
+import {
+  DEMO_CATALOG,
+  getNextDemoId,
+  type DemoDefinition,
+  type DemoEvalResult,
+  type DemoGroup,
+} from '../engine/demos';
 import { getFactionPortraitSvg } from '../render/portraits';
 import { soundEngine } from '../audio/soundEngine';
 import type {
+  ActiveDemoSession,
   AdvisorId,
   Asteroid,
   BlueprintId,
@@ -86,6 +95,10 @@ export function renderTitleScreen(options: {
               </button>`
             : ''
         }
+
+        <button class="btn btn-primary w-full" data-action="open-training-hub" style="min-height:44px;font-size:13px;">
+          ◈ TRAINING SIMULATOR — ${getCompletedDemos().length}/${DEMO_CATALOG.length} INTERACTIVE DEMOS
+        </button>
 
         <div class="panel-section inset-box">
           <div class="section-header">
@@ -233,10 +246,16 @@ export function renderAsteroidInspector(
       <div class="action-grid">
         ${
           isPlayer
-            ? `<button class="btn btn-primary" data-action="enter-colony" data-id="${ast.id}">SURFACE VIEW</button>
-               <button class="btn ${hasEngineHere ? 'btn-amber' : ''}" data-action="start-thruster-target" data-id="${ast.id}" ${hasEngineHere ? '' : 'disabled'}>${ast.thrusterTarget ? 'RE-AIM THRUST' : 'AIM THRUSTER'}</button>
-               ${ast.thrusterTarget ? `<button class="btn btn-sm" data-action="stop-thruster" data-id="${ast.id}">CUT ENGINES</button>` : ''}
-               <button class="btn btn-sm" data-action="open-tab" data-tab="fleets">HANGAR & SILOS</button>`
+            ? (() => {
+                const canReinforceHere = playerColonies.some(
+                  (c) => c.id !== ast.id && c.stationedShips.interceptor + c.stationedShips.frigate > 0
+                );
+                return `<button class="btn btn-primary" data-action="enter-colony" data-id="${ast.id}">SURFACE VIEW</button>
+                   <button class="btn ${hasEngineHere ? 'btn-amber' : ''}" data-action="start-thruster-target" data-id="${ast.id}" ${hasEngineHere ? '' : 'disabled'}>${ast.thrusterTarget ? 'RE-AIM THRUST' : 'AIM THRUSTER'}</button>
+                   ${ast.thrusterTarget ? `<button class="btn btn-sm" data-action="stop-thruster" data-id="${ast.id}">CUT ENGINES</button>` : ''}
+                   ${canReinforceHere ? `<button class="btn btn-green btn-sm" data-action="quick-reinforce" data-id="${ast.id}">REINFORCE HERE</button>` : ''}
+                   <button class="btn btn-sm" data-action="open-tab" data-tab="fleets">HANGAR & SILOS</button>`;
+              })()
             : `
                ${!ast.scannedByPlayer ? `<button class="btn btn-primary" data-action="quick-scout" data-id="${ast.id}" ${hasScoutAnywhere ? '' : 'disabled'}>SEND SCOUT</button>` : ''}
                ${ast.owner === null ? `<button class="btn btn-green" data-action="quick-colonize" data-id="${ast.id}" ${hasColShipAnywhere ? '' : 'disabled'}>COLONIZE</button>` : ''}
@@ -748,7 +767,8 @@ export function renderFleetsOverlay(state: GameState): string {
                   <button class="btn btn-sm btn-primary" data-action="start-fleet-target" data-id="${c.id}" data-mission="scout" ${c.stationedShips.scout <= 0 ? 'disabled' : ''}>SEND SCOUT</button>
                   <button class="btn btn-sm btn-green" data-action="start-fleet-target" data-id="${c.id}" data-mission="colonize" ${c.stationedShips.colony_ship <= 0 ? 'disabled' : ''}>COLONIZE</button>
                   <button class="btn btn-sm btn-amber" data-action="start-fleet-target" data-id="${c.id}" data-mission="attack" ${c.stationedShips.interceptor + c.stationedShips.frigate <= 0 ? 'disabled' : ''}>DISPATCH RAID</button>
-                  <button class="btn btn-sm btn-danger" data-action="start-missile-target" data-id="${c.id}" ${c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear <= 0 || !hasSilo ? 'disabled' : ''}>FIRE MISSILE</button>
+                  <button class="btn btn-sm btn-primary" data-action="start-fleet-target" data-id="${c.id}" data-mission="reinforce" ${colonies.length < 2 || c.stationedShips.interceptor + c.stationedShips.frigate + c.stationedShips.scout <= 0 ? 'disabled' : ''}>REINFORCE</button>
+                  <button class="btn btn-sm btn-danger" style="grid-column:span 2;" data-action="start-missile-target" data-id="${c.id}" ${c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear <= 0 || !hasSilo ? 'disabled' : ''}>FIRE MISSILE</button>
                 </div>
                 ${hasYard ? `<div class="row" style="gap:4px;">
                   <button class="btn btn-sm" data-action="queue-ship" data-id="${c.id}" data-ship="scout">+SCT</button>
@@ -820,6 +840,7 @@ export function renderLogAndSettingsOverlay(state: GameState): string {
             <button class="btn btn-sm ${soundEngine.isAmbientEnabled() ? 'btn-active' : ''}" data-action="toggle-ambient">DEEP-SPACE DRONE: ${soundEngine.isAmbientEnabled() ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm btn-primary" data-action="open-saves">SAVE / LOAD MENU</button>
             <button class="btn btn-sm btn-amber" data-action="open-help">FIELD MANUAL</button>
+            <button class="btn btn-sm btn-green" data-action="open-training-hub">TRAINING DEMOS</button>
           </div>
         </div>
 
@@ -1214,4 +1235,201 @@ export function renderDiplomaticProposalModal(
     </div>
   `;
 }
+
+export function renderTrainingHubOverlay(hasCampaignToReturn: boolean): string {
+  const completed = new Set(getCompletedDemos());
+  const groups: DemoGroup[] = [
+    'Foundations',
+    'Expansion & Economy',
+    'Fleets & Offense',
+    'Defense',
+    'Politics & Special',
+  ];
+
+  const groupHtml = groups
+    .map((group) => {
+      const demos = DEMO_CATALOG.filter((d) => d.group === group);
+      return `
+        <div class="section-header" style="margin-top:4px;">
+          <span class="section-title">${escapeHtml(group)}</span>
+          <span class="text-dim mono">${demos.filter((d) => completed.has(d.id)).length}/${demos.length} DONE</span>
+        </div>
+        <div class="cards-grid">
+          ${demos
+            .map((d) => {
+              const isDone = completed.has(d.id);
+              return `<div class="panel-section steel-panel">
+                <div class="row-between">
+                  <strong class="mono" style="font-size:13px;color:${isDone ? 'var(--green)' : 'var(--amber)'}">
+                    #${d.number} ${escapeHtml(d.title)}
+                  </strong>
+                  <span class="tag ${isDone ? 'tag-alliance' : ''}">${isDone ? '✓ DONE' : d.durationLabel}</span>
+                </div>
+                <div class="text-dim" style="font-size:12px;line-height:1.4;">${escapeHtml(d.shortDesc)}</div>
+                <button class="btn btn-sm ${isDone ? '' : 'btn-primary'} w-full" data-action="start-demo" data-demo="${d.id}">
+                  ${isDone ? 'REPLAY DRILL' : '▶ LAUNCH DRILL'}
+                </button>
+              </div>`;
+            })
+            .join('')}
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="overlay-screen" style="z-index:47;">
+      <div class="overlay-header">
+        <span class="overlay-title">TRAINING SIMULATOR (${completed.size}/${DEMO_CATALOG.length})</span>
+        <div class="row" style="gap:6px;">
+          ${
+            hasCampaignToReturn
+              ? `<button class="btn btn-sm btn-green" data-action="return-to-campaign">← CAMPAIGN</button>`
+              : ''
+          }
+          <button class="btn btn-sm" data-action="close-training-hub">✕ CLOSE</button>
+        </div>
+      </div>
+      <div class="overlay-body">
+        <div class="panel-section inset-box">
+          <div class="text-dim" style="font-size:13px;line-height:1.45;">
+            Each drill is a <strong class="text-cyan">standalone, isolated micro-scenario</strong> that explains a system first and then lets you perform it hands-on. Pick any drill in any order — your main campaign saves are never affected.
+          </div>
+        </div>
+        ${groupHtml}
+      </div>
+    </div>
+  `;
+}
+
+export function renderDemoBriefingModal(def: DemoDefinition, evalResult: DemoEvalResult): string {
+  return `
+    <div class="overlay-screen" style="z-index:49;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.9);">
+      <div class="title-card steel-panel" style="max-width:500px;max-height:86dvh;overflow-y:auto;">
+        <div class="section-header">
+          <span class="section-title" style="font-size:14px;">DRILL #${def.number}: ${escapeHtml(def.title)}</span>
+          <span class="tag tag-amber">${escapeHtml(def.group)}</span>
+        </div>
+
+        <div class="panel-section inset-box" style="gap:6px;">
+          <span class="mono text-cyan" style="font-size:11px;letter-spacing:0.08em;">HOW IT WORKS</span>
+          <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:6px;font-size:13px;line-height:1.45;">
+            ${def.howItWorks.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}
+          </ul>
+        </div>
+
+        <div class="panel-section inset-box" style="gap:5px;">
+          <span class="mono text-amber" style="font-size:11px;letter-spacing:0.08em;">YOUR OBJECTIVES (PERFORM THESE NOW)</span>
+          <div class="col" style="gap:4px;">
+            ${evalResult.tasks
+              .map(
+                (t) => `<div class="mono" style="font-size:12px;color:${t.done ? 'var(--green)' : 'var(--text-main)'}">
+                  ${t.done ? '☑' : '☐'} ${escapeHtml(t.label)}
+                </div>`
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="row">
+          <button class="btn" style="flex:1;" data-action="exit-demo-to-hub">TRAINING HUB</button>
+          <button class="btn btn-amber" style="flex:1.5;min-height:44px;" data-action="begin-demo-drill">▶ BEGIN DRILL</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderDemoHudBar(
+  def: DemoDefinition,
+  session: ActiveDemoSession,
+  evalResult: DemoEvalResult
+): string {
+  const doneCount = evalResult.tasks.filter((t) => t.done).length;
+  const totalCount = evalResult.tasks.length;
+  const nextTask = evalResult.tasks.find((t) => !t.done);
+
+  if (session.collapsed) {
+    return `
+      <div class="demo-hud-pill steel-panel">
+        <span class="mono text-amber" style="font-size:11px;">DRILL #${def.number} (${doneCount}/${totalCount})</span>
+        <button class="btn btn-sm btn-primary" data-action="demo-toggle-collapse">SHOW</button>
+        <button class="btn btn-sm" data-action="exit-demo-to-hub">HUB</button>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="demo-hud-bar steel-panel">
+      <div class="row-between" style="gap:6px;">
+        <span class="mono text-amber" style="font-size:12px;font-weight:700;">
+          DRILL #${def.number}: ${escapeHtml(def.title)} (${doneCount}/${totalCount})
+        </span>
+        <div class="row" style="gap:4px;flex-wrap:nowrap;">
+          <button class="btn btn-sm" data-action="demo-open-briefing">INFO</button>
+          <button class="btn btn-sm btn-primary" data-action="demo-locate">LOCATE</button>
+          <button class="btn btn-sm" data-action="demo-reset">RESET</button>
+          <button class="btn btn-sm" data-action="demo-toggle-collapse">MIN</button>
+          <button class="btn btn-sm btn-danger" data-action="exit-demo-to-hub">HUB</button>
+        </div>
+      </div>
+      <div class="demo-task-list">
+        ${evalResult.tasks
+          .map(
+            (t) => `<div class="demo-task-item ${t.done ? 'done' : t.id === nextTask?.id ? 'current' : ''}">
+              <span>${t.done ? '☑' : '☐'}</span>
+              <span>${escapeHtml(t.label)}</span>
+            </div>`
+          )
+          .join('')}
+      </div>
+    </div>
+  `;
+}
+
+export function renderDemoOutcomeModal(def: DemoDefinition, session: ActiveDemoSession): string {
+  const isPass = session.status === 'completed';
+  const nextId = getNextDemoId(def.id);
+
+  return `
+    <div class="overlay-screen" style="z-index:50;justify-content:center;align-items:center;padding:16px;background:rgba(4,8,12,0.9);">
+      <div class="title-card steel-panel" style="max-width:460px;">
+        <div class="title-logo">
+          <h1 style="color:${isPass ? 'var(--green)' : 'var(--red)'};font-size:24px;">
+            ${isPass ? 'DRILL COMPLETE!' : 'DRILL FAILED'}
+          </h1>
+          <div class="title-sub">DRILL #${def.number} — ${escapeHtml(def.title)}</div>
+        </div>
+
+        <p style="text-align:center;margin:0;line-height:1.45;font-size:13px;">
+          ${
+            isPass
+              ? `Excellent work, Commander. You have mastered <strong>${escapeHtml(def.title)}</strong>!`
+              : escapeHtml(session.failReason ?? 'Objective failed.')
+          }
+        </p>
+
+        ${
+          !isPass
+            ? `<div class="panel-section inset-box">
+                <span class="mono text-amber" style="font-size:11px;">TACTICAL TIP</span>
+                <div class="text-dim" style="font-size:12px;line-height:1.4;">${escapeHtml(def.failTip)}</div>
+              </div>`
+            : ''
+        }
+
+        <div class="row">
+          <button class="btn" style="flex:1;" data-action="exit-demo-to-hub">TRAINING HUB</button>
+          <button class="btn ${isPass ? '' : 'btn-amber'}" style="flex:1;" data-action="demo-reset">${isPass ? 'REPLAY' : '↻ RETRY DRILL'}</button>
+          ${
+            isPass && nextId
+              ? `<button class="btn btn-green" style="flex:1.2;" data-action="start-demo" data-demo="${nextId}">NEXT DRILL →</button>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 

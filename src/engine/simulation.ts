@@ -96,8 +96,8 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
   // 7. Check victory & defeat conditions
   checkOutcome(state, result.sounds);
 
-  // 8. Autosave trigger every 40 game days
-  if (state.stardateDay - state.lastAutosaveDay >= 40) {
+  // 8. Autosave trigger every 40 game days (never during isolated training demos)
+  if (!state.isDemoMode && state.stardateDay - state.lastAutosaveDay >= 40) {
     state.lastAutosaveDay = state.stardateDay;
     result.autosaveDue = true;
   }
@@ -973,6 +973,7 @@ function updateAIFactions(
   daysElapsed: number,
   sounds: SoundCue[]
 ): void {
+  if (state.isDemoMode) return;
   const diffAggro = state.difficulty === 'cadet' ? 0.65 : state.difficulty === 'overlord' ? 1.4 : 1.0;
 
   for (const fid of AI_FACTION_IDS) {
@@ -1242,6 +1243,7 @@ function aiBuildOnColony(state: GameState, ast: Asteroid, fid: FactionId): void 
 }
 
 function checkOutcome(state: GameState, sounds: SoundCue[]): void {
+  if (state.isDemoMode) return;
   const playerColonies = getFactionColonies(state, 'player');
   const playerColonyShipsInFlight = state.fleets.some(
     (f) => f.owner === 'player' && f.mission === 'colonize' && f.ships.colony_ship > 0
