@@ -334,11 +334,129 @@ export function renderAsteroidInspector(
   `;
 }
 
+export function renderShipClassIconSvg(
+  shipClass: ShipClass,
+  color: string,
+  accent: string,
+  size = 16
+): string {
+  let body = '';
+  if (shipClass === 'cruiser') {
+    body = `<polygon points="15,0 7,-4.5 2,-9 -11,-9 -8,-3 -11,0 -8,3 -11,9 2,9 7,4.5" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <rect x="-2" y="-2.5" width="8" height="5" fill="#fde047"/>`;
+  } else if (shipClass === 'frigate') {
+    body = `<polygon points="13,0 4,-5 -4,-9 -10,-6 -8,0 -10,6 -4,9 4,5" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <rect x="-1" y="-2" width="6" height="4" fill="#e2f1ff"/>`;
+  } else if (shipClass === 'bomber') {
+    body = `<polygon points="10,0 2,-9 -8,-8 -5,0 -8,8 2,9" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <circle cx="3" cy="0" r="2.3" fill="#fb923c"/>`;
+  } else if (shipClass === 'interceptor') {
+    body = `<polygon points="12,0 -7,-7.5 -4,0 -7,7.5" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <circle cx="3" cy="0" r="1.9" fill="#ffffff"/>`;
+  } else if (shipClass === 'assault_pod') {
+    body = `<polygon points="10,-3 10,3 3,7 -8,5 -8,-5 3,-7" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <rect x="-3" y="-2.5" width="7" height="5" fill="#34d399"/>`;
+  } else if (shipClass === 'freighter') {
+    body = `<rect x="-9" y="-5.5" width="18" height="11" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <rect x="-6" y="-3.5" width="5" height="7" fill="#f0a830"/>
+      <rect x="1" y="-3.5" width="5" height="7" fill="#f0a830"/>`;
+  } else if (shipClass === 'colony_ship') {
+    body = `<rect x="-9" y="-5.5" width="18" height="11" fill="${color}" stroke="#090e14" stroke-width="1.4"/>
+      <rect x="-4" y="-2.5" width="8" height="5" fill="${accent}"/>`;
+  } else {
+    body = `<polygon points="10,0 -6,-5 -3,0 -6,5" fill="${color}" stroke="#090e14" stroke-width="1.4"/>`;
+  }
+
+  return `<svg class="ship-icon-svg" width="${size}" height="${size}" viewBox="-14 -12 31 24" aria-hidden="true">${body}</svg>`;
+}
+
+export function renderSelectedOrbitalShipCard(
+  state: GameState,
+  ast: Asteroid,
+  shipClass: ShipClass
+): string {
+  const def = SHIPS[shipClass];
+  const countHere = ast.stationedShips[shipClass] ?? 0;
+  const isPlayer = ast.owner === 'player';
+  const ownerFaction = ast.owner ? state.factions[ast.owner] : state.factions.player;
+  const oreText = formatOreCost(def.costOres);
+  const empireTotal = isPlayer
+    ? getFactionColonies(state, 'player').reduce((acc, c) => acc + (c.stationedShips[shipClass] ?? 0), 0)
+    : countHere;
+
+  const specialTags: string[] = [];
+  if (def.cargoCapacity) {
+    specialTags.push(`<span class="tag tag-amber">CARGO HOLD: ${def.cargoCapacity}u ORE</span>`);
+  }
+  if (def.sensorRange) {
+    specialTags.push(`<span class="tag">MOBILE RADAR: ${def.sensorRange}u</span>`);
+  }
+  if (def.canCapture) {
+    specialTags.push(`<span class="tag tag-alliance">MARINE BOARDING: CAPTURES COLONIES</span>`);
+  }
+  if (shipClass === 'colony_ship') {
+    specialTags.push(`<span class="tag tag-alliance">COLONIZATION: FOUNDS COMMAND HUB</span>`);
+  }
+  if (def.antiSurfaceBonus && def.antiSurfaceBonus > 1) {
+    const bonusPct = Math.round((def.antiSurfaceBonus - 1) * 100);
+    specialTags.push(`<span class="tag tag-amber">SIEGE BONUS: +${bonusPct}% VS SHIELDS &amp; SURFACE</span>`);
+  }
+
+  return `
+    <div class="panel-section steel-panel orbital-ship-card">
+      <div class="section-header">
+        <div class="row" style="gap:6px;flex-wrap:nowrap;min-width:0;">
+          ${renderShipClassIconSvg(shipClass, ownerFaction.color, ownerFaction.accent, 22)}
+          <div class="col" style="gap:1px;min-width:0;">
+            <span class="section-title" style="color:${ownerFaction.color}">${escapeHtml(def.name)}</span>
+            <span class="mono text-dim" style="font-size:10px;">
+              ${def.short} • ${isPlayer ? `ORBITING ${escapeHtml(ast.name.toUpperCase())}` : `${escapeHtml(ownerFaction.name.toUpperCase())} GARRISON`}
+            </span>
+          </div>
+        </div>
+        <div class="row" style="gap:6px;flex-wrap:nowrap;">
+          <span class="tag tag-amber" style="margin:0;">×${countHere}</span>
+          <button class="btn btn-sm" style="min-height:26px;padding:2px 7px;" data-action="clear-orbital-ship" aria-label="Close ship info">✕</button>
+        </div>
+      </div>
+
+      <div class="text-dim" style="font-size:12px;">${escapeHtml(def.description)}</div>
+
+      <div class="kv-grid">
+        <div class="kv-cell inset-box">
+          <span class="kv-k">ATTACK</span>
+          <span class="kv-v text-amber">${def.attack}${def.antiSurfaceBonus && def.antiSurfaceBonus > 1 ? ` <small class="text-dim">(+${Math.round((def.antiSurfaceBonus - 1) * 100)}%)</small>` : ''}</span>
+        </div>
+        <div class="kv-cell inset-box">
+          <span class="kv-k">HULL HP</span>
+          <span class="kv-v text-green">${def.hp}</span>
+        </div>
+        <div class="kv-cell inset-box">
+          <span class="kv-k">CRUISE SPD</span>
+          <span class="kv-v text-cyan">${def.speed} u/s</span>
+        </div>
+        <div class="kv-cell inset-box">
+          <span class="kv-k">${isPlayer ? 'IN ORBIT / EMPIRE' : 'IN ORBIT'}</span>
+          <span class="kv-v text-amber">${isPlayer ? `${countHere} / ${empireTotal}` : `${countHere}`}</span>
+        </div>
+      </div>
+
+      <div class="row-between mono text-dim" style="font-size:11px;padding:4px 6px;background:var(--bg-inset);border-radius:3px;">
+        <span>COST: <strong class="text-amber">${def.costCredits} Cr</strong>${oreText ? ` • ${escapeHtml(oreText)}` : ''}</span>
+        <span>BUILD: <strong class="text-cyan">${def.buildTime}s</strong></span>
+      </div>
+
+      ${specialTags.length > 0 ? `<div class="row" style="gap:5px;">${specialTags.join('')}</div>` : ''}
+    </div>
+  `;
+}
+
 export function renderColonySidebar(
   state: GameState,
   ast: Asteroid,
   buildMode: BuildingType | null,
-  selectedBuilding: BuildingInstance | null
+  selectedBuilding: BuildingInstance | null,
+  selectedOrbitalShip: ShipClass | null = null
 ): string {
   const isPlayer = ast.owner === 'player';
   const faction = state.factions.player;
@@ -348,9 +466,11 @@ export function renderColonySidebar(
     ? (state.agents ?? []).filter((a) => a.status === 'stationed' && a.asteroidId === ast.id)
     : [];
 
-  const selectedHtml = selectedBuilding
-    ? renderSelectedBuildingCard(state, ast, selectedBuilding)
-    : '';
+  const selectedHtml = selectedOrbitalShip && (ast.stationedShips[selectedOrbitalShip] ?? 0) > 0
+    ? renderSelectedOrbitalShipCard(state, ast, selectedOrbitalShip)
+    : selectedBuilding
+      ? renderSelectedBuildingCard(state, ast, selectedBuilding)
+      : '';
 
   const buildCards = isPlayer
     ? BUILDING_ORDER.map((type) => {

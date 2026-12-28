@@ -1,4 +1,4 @@
-import { BUILDINGS, ORES, ROCK_TYPES, WARHEADS } from '../data/catalog';
+import { BUILDINGS, ORES, ROCK_TYPES, SHIPS, WARHEADS } from '../data/catalog';
 import { canPlaceBuilding } from '../engine/commands';
 import type { Asteroid, BuildingInstance, BuildingType, GameState, ShipClass } from '../types/game';
 
@@ -6,6 +6,45 @@ export interface ColonyCamera {
   offsetX: number;
   offsetY: number;
   zoom: number;
+}
+
+export const ORBITAL_SHIP_ORDER: readonly ShipClass[] = [
+  'cruiser',
+  'frigate',
+  'bomber',
+  'assault_pod',
+  'interceptor',
+  'freighter',
+  'colony_ship',
+  'scout',
+];
+
+export const MAX_VISIBLE_ORBITAL_SHIPS_PER_CLASS = 8;
+const ORBIT_ALTITUDE = 80;
+
+export interface OrbitalShipPlacement {
+  shipClass: ShipClass;
+  sx: number;
+  sy: number;
+  groundX: number;
+  groundY: number;
+  screenAngle: number;
+  depth: number;
+}
+
+export interface OrbitalShipCluster {
+  shipClass: ShipClass;
+  count: number;
+  centerX: number;
+  centerY: number;
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+  badgeX: number;
+  badgeY: number;
+  shipRadius: number;
+  ships: OrbitalShipPlacement[];
 }
 
 const BASE_TILE_W = 74;
@@ -723,6 +762,238 @@ function drawBattleShipSprite(
   }
 }
 
+const ORBITAL_SHIP_METRICS: Record<ShipClass, { colGap: number; rowGap: number; shipRadius: number }> = {
+  cruiser: { colGap: 25, rowGap: 18, shipRadius: 15 },
+  frigate: { colGap: 21, rowGap: 15, shipRadius: 13 },
+  bomber: { colGap: 19, rowGap: 14, shipRadius: 11.5 },
+  colony_ship: { colGap: 19, rowGap: 13.5, shipRadius: 11 },
+  freighter: { colGap: 19, rowGap: 13.5, shipRadius: 11 },
+  assault_pod: { colGap: 17, rowGap: 13, shipRadius: 10 },
+  interceptor: { colGap: 16, rowGap: 12, shipRadius: 9.5 },
+  scout: { colGap: 14.5, rowGap: 11, shipRadius: 8.5 },
+};
+
+const WING_FORMATIONS: Record<number, readonly [number, number][]> = {
+  1: [[0, 0]],
+  2: [
+    [-0.52, 0],
+    [0.52, 0],
+  ],
+  3: [
+    [0, -0.45],
+    [-0.6, 0.45],
+    [0.6, 0.45],
+  ],
+  4: [
+    [-0.55, -0.48],
+    [0.55, -0.48],
+    [-0.55, 0.48],
+    [0.55, 0.48],
+  ],
+  5: [
+    [-0.95, -0.48],
+    [0, -0.48],
+    [0.95, -0.48],
+    [-0.5, 0.52],
+    [0.5, 0.52],
+  ],
+  6: [
+    [-0.95, -0.48],
+    [0, -0.48],
+    [0.95, -0.48],
+    [-0.95, 0.52],
+    [0, 0.52],
+    [0.95, 0.52],
+  ],
+  7: [
+    [-1.26, -0.5],
+    [-0.42, -0.5],
+    [0.42, -0.5],
+    [1.26, -0.5],
+    [-0.85, 0.52],
+    [0, 0.52],
+    [0.85, 0.52],
+  ],
+  8: [
+    [-1.26, -0.5],
+    [-0.42, -0.5],
+    [0.42, -0.5],
+    [1.26, -0.5],
+    [-1.26, 0.52],
+    [-0.42, 0.52],
+    [0.42, 0.52],
+    [1.26, 0.52],
+  ],
+};
+
+function getClusterOrbitAngles(clusterCount: number): number[] {
+  if (clusterCount <= 0) return [];
+  if (clusterCount === 1) return [-Math.PI * 0.5];
+  if (clusterCount === 2) return [-Math.PI * 0.72, -Math.PI * 0.28];
+  if (clusterCount === 3) return [-Math.PI * 0.78, -Math.PI * 0.5, -Math.PI * 0.22];
+  if (clusterCount === 4) return [-Math.PI * 0.86, -Math.PI * 0.62, -Math.PI * 0.38, -Math.PI * 0.14];
+  const angles: number[] = [];
+  const start = -Math.PI * 0.82;
+  const step = (Math.PI * 2) / clusterCount;
+  for (let i = 0; i < clusterCount; i++) {
+    angles.push(start + i * step);
+  }
+  return angles;
+}
+
+export function computeStationedOrbitalLayout(
+  asteroid: Asteroid,
+  width: number,
+  height: number,
+  camera: ColonyCamera,
+  nowSec: number
+): OrbitalShipCluster[] {
+  if (!asteroid.owner) return [];
+
+  const activeClasses = ORBITAL_SHIP_ORDER.filter((cls) => (asteroid.stationedShips[cls] ?? 0) > 0);
+  if (activeClasses.length === 0) return [];
+
+  const tw = BASE_TILE_W * camera.zoom;
+  const th = BASE_TILE_H * camera.zoom;
+  const centerGrid = (asteroid.gridSize - 1) / 2;
+  const orbitIsoR = asteroid.gridSize * 0.86;
+  const angles = getClusterOrbitAngles(activeClasses.length);
+
+  const clusters: OrbitalShipCluster[] = [];
+
+  for (let ci = 0; ci < activeClasses.length; ci++) {
+    const cls = activeClasses[ci];
+    const totalCount = asteroid.stationedShips[cls] ?? 0;
+    const visibleCount = Math.min(MAX_VISIBLE_ORBITAL_SHIPS_PER_CLASS, totalCount);
+    const phi = angles[ci];
+
+    // Map screen-even angle phi onto the concentric isometric orbital ellipse
+    const u = Math.cos(phi) * orbitIsoR;
+    const v = Math.sin(phi) * orbitIsoR;
+    const gx = centerGrid + (u + v) / 2;
+    const gy = centerGrid + (v - u) / 2;
+    const anchorGround = tileToIsoScreen(gx, gy, asteroid.gridSize, width, height, camera);
+    const anchorCenterX = anchorGround.x;
+    const anchorCenterY = anchorGround.y + th * 0.4 - ORBIT_ALTITUDE * camera.zoom;
+
+    // Shared clockwise orbital tangent heading for every ship in this squadron
+    const tanX = -Math.sin(phi) * (tw / 2);
+    const tanY = Math.cos(phi) * (th / 2);
+    const screenAngle = Math.atan2(tanY, tanX);
+
+    const metrics = ORBITAL_SHIP_METRICS[cls];
+    const formation = WING_FORMATIONS[visibleCount] ?? WING_FORMATIONS[MAX_VISIBLE_ORBITAL_SHIPS_PER_CLASS];
+
+    const ships: OrbitalShipPlacement[] = [];
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+
+    for (let si = 0; si < visibleCount; si++) {
+      const [fx, fy] = formation[si];
+      const dx = fx * metrics.colGap * camera.zoom;
+      const dy = fy * metrics.rowGap * camera.zoom;
+      const bob = Math.sin(nowSec * 1.6 + ci * 1.7 + si * 0.45) * 1.4 * camera.zoom;
+      const sx = anchorCenterX + dx;
+      const sy = anchorCenterY + dy + bob;
+      const groundX = anchorCenterX + dx;
+      const groundY = anchorGround.y + th * 0.45 + dy * 0.65;
+
+      ships.push({
+        shipClass: cls,
+        sx,
+        sy,
+        groundX,
+        groundY,
+        screenAngle,
+        depth: groundY,
+      });
+
+      const pad = metrics.shipRadius * camera.zoom;
+      if (sx - pad < minX) minX = sx - pad;
+      if (sx + pad > maxX) maxX = sx + pad;
+      if (sy - pad < minY) minY = sy - pad;
+      if (sy + pad > maxY) maxY = sy + pad;
+    }
+
+    ships.sort((a, b) => a.depth - b.depth);
+
+    const badgeX = (minX + maxX) / 2;
+    const badgeY = maxY + Math.max(9, 11 * camera.zoom);
+
+    clusters.push({
+      shipClass: cls,
+      count: totalCount,
+      centerX: (minX + maxX) / 2,
+      centerY: (minY + maxY) / 2,
+      minX,
+      maxX,
+      minY,
+      maxY,
+      badgeX,
+      badgeY,
+      shipRadius: metrics.shipRadius,
+      ships,
+    });
+  }
+
+  clusters.sort((a, b) => a.centerY - b.centerY);
+  return clusters;
+}
+
+export function pickOrbitalShipAtScreen(
+  asteroid: Asteroid,
+  sx: number,
+  sy: number,
+  width: number,
+  height: number,
+  camera: ColonyCamera,
+  nowSec: number,
+  touchPadding = 12
+): ShipClass | null {
+  const clusters = computeStationedOrbitalLayout(asteroid, width, height, camera, nowSec);
+  if (clusters.length === 0) return null;
+
+  let bestClass: ShipClass | null = null;
+  let bestDist = Infinity;
+
+  for (const cluster of clusters) {
+    const shipHitR = Math.max(16, cluster.shipRadius * camera.zoom + touchPadding);
+    let clusterHit = false;
+    let minD = Infinity;
+
+    for (const ship of cluster.ships) {
+      const d = Math.hypot(sx - ship.sx, sy - ship.sy);
+      if (d < minD) minD = d;
+      if (d <= shipHitR) {
+        clusterHit = true;
+      }
+    }
+
+    // Also allow tapping anywhere inside the cluster's padded bounding box or its ×N badge pill
+    const boxPad = Math.max(8, touchPadding * 0.75);
+    const inClusterBox =
+      sx >= cluster.minX - boxPad &&
+      sx <= cluster.maxX + boxPad &&
+      sy >= cluster.minY - boxPad &&
+      sy <= cluster.badgeY + 10 + boxPad * 0.6;
+
+    if (inClusterBox) {
+      clusterHit = true;
+      const centerDist = Math.hypot(sx - cluster.centerX, sy - cluster.centerY);
+      if (centerDist < minD) minD = centerDist;
+    }
+
+    if (clusterHit && minD < bestDist) {
+      bestDist = minD;
+      bestClass = cluster.shipClass;
+    }
+  }
+
+  return bestClass;
+}
+
 export function renderColonySurface(
   ctx: CanvasRenderingContext2D,
   width: number,
@@ -734,7 +1005,9 @@ export function renderColonySurface(
   hoverTile: { x: number; y: number } | null,
   buildMode: BuildingType | null,
   nowSec: number,
-  highlightTiles: { x: number; y: number }[] = []
+  highlightTiles: { x: number; y: number }[] = [],
+  selectedOrbitalShipClass: ShipClass | null = null,
+  hoverOrbitalShipClass: ShipClass | null = null
 ): void {
   // Deep-space star backdrop
   ctx.fillStyle = '#070b10';
@@ -987,67 +1260,122 @@ export function renderColonySurface(
     ctx.restore();
   }
 
-  // Stationed ships sitting still in high orbit over the asteroid (all 8 classes!)
+  // Stationed ships sitting still in high orbit over the asteroid, clustered by ship class
   if (asteroid.owner) {
     const ownerFaction = state.factions[asteroid.owner];
-    const center = (asteroid.gridSize - 1) / 2;
-    const orbitR = asteroid.gridSize * 0.58;
-    const parkedShips: { cls: ShipClass; x: number; y: number; slotIdx: number }[] = [];
-    let slotIdx = 0;
-    const orbitOrder: ShipClass[] = [
-      'cruiser',
-      'frigate',
-      'bomber',
-      'assault_pod',
-      'interceptor',
-      'freighter',
-      'colony_ship',
-      'scout',
-    ];
-    for (const cls of orbitOrder) {
-      const count = Math.min(8, asteroid.stationedShips[cls] ?? 0);
-      for (let k = 0; k < count; k++) {
-        const theta = (slotIdx * 2.39996 + 0.5) % (Math.PI * 2);
-        parkedShips.push({
-          cls,
-          x: center + Math.cos(theta) * orbitR,
-          y: center + Math.sin(theta) * orbitR,
-          slotIdx,
-        });
-        slotIdx++;
-      }
-    }
-    parkedShips.sort((a, b) => a.x + a.y - (b.x + b.y));
-    for (const ps of parkedShips) {
-      const ground = tileToIsoScreen(ps.x, ps.y, asteroid.gridSize, width, height, camera);
-      const sr = (ps.cls === 'cruiser' ? 12 : ps.cls === 'frigate' ? 9 : 5.5) * camera.zoom;
+    const clusters = computeStationedOrbitalLayout(asteroid, width, height, camera, nowSec);
+
+    for (const cluster of clusters) {
+      const isSelected = selectedOrbitalShipClass === cluster.shipClass;
+      const isHovered = !isSelected && hoverOrbitalShipClass === cluster.shipClass;
+
+      // 1. Soft ground drop-shadows beneath the orbiting squadron
+      const sr = (cluster.shipClass === 'cruiser' ? 11.5 : cluster.shipClass === 'frigate' ? 8.5 : 5.5) * camera.zoom;
       ctx.save();
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
-      ctx.beginPath();
-      ctx.ellipse(ground.x, ground.y + th * 0.45, sr, sr * 0.5, 0, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.24)';
+      for (const ps of cluster.ships) {
+        ctx.beginPath();
+        ctx.ellipse(ps.groundX, ps.groundY, sr, sr * 0.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
 
-      const bob = Math.sin(nowSec * 1.6 + ps.slotIdx * 1.9) * 1.5 * camera.zoom;
-      const sx = ground.x;
-      const sy = ground.y + th * 0.4 - 92 * camera.zoom + bob;
-      const facing = Math.atan2(center - ps.y, center - ps.x) + Math.PI / 2;
-      const isoVx = (Math.cos(facing) - Math.sin(facing)) * (tw / 2);
-      const isoVy = (Math.cos(facing) + Math.sin(facing)) * (th / 2);
-      drawBattleShipSprite(
-        ctx,
-        sx,
-        sy,
-        Math.atan2(isoVy, isoVx),
-        ps.cls,
-        ownerFaction.color,
-        ownerFaction.accent,
-        1,
-        camera.zoom,
-        nowSec,
-        false,
-        false
-      );
+      // 2. Tactical selection / hover reticle enclosing the cluster
+      if (isSelected || isHovered) {
+        const pad = Math.max(6, 7 * camera.zoom);
+        const rx = cluster.minX - pad;
+        const ry = cluster.minY - pad;
+        const rw = cluster.maxX - cluster.minX + pad * 2;
+        const rh = cluster.maxY - cluster.minY + pad * 2;
+        const pulse = isSelected ? 0.72 + 0.28 * Math.sin(nowSec * 6.5) : 0.75;
+        const strokeCol = isSelected ? '#f0a830' : '#38d6d6';
+        const fillCol = isSelected
+          ? `rgba(240, 168, 48, ${0.1 + 0.08 * pulse})`
+          : 'rgba(56, 214, 214, 0.09)';
+
+        ctx.save();
+        ctx.fillStyle = fillCol;
+        ctx.strokeStyle = strokeCol;
+        ctx.globalAlpha = pulse;
+        ctx.lineWidth = isSelected ? 2 : 1.4;
+        ctx.setLineDash(isSelected ? [] : [4, 3]);
+        ctx.beginPath();
+        ctx.roundRect(rx, ry, rw, rh, 6);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Corner ticks for crisp military-HUD feel when selected
+        if (isSelected) {
+          const tick = Math.min(8, rw * 0.22, rh * 0.35);
+          ctx.lineWidth = 2.4;
+          ctx.strokeStyle = '#fde047';
+          ctx.beginPath();
+          // Top-left
+          ctx.moveTo(rx, ry + tick);
+          ctx.lineTo(rx, ry);
+          ctx.lineTo(rx + tick, ry);
+          // Top-right
+          ctx.moveTo(rx + rw - tick, ry);
+          ctx.lineTo(rx + rw, ry);
+          ctx.lineTo(rx + rw, ry + tick);
+          // Bottom-left
+          ctx.moveTo(rx, ry + rh - tick);
+          ctx.lineTo(rx, ry + rh);
+          ctx.lineTo(rx + tick, ry + rh);
+          // Bottom-right
+          ctx.moveTo(rx + rw - tick, ry + rh);
+          ctx.lineTo(rx + rw, ry + rh);
+          ctx.lineTo(rx + rw, ry + rh - tick);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // 3. Draw every visible ship in the cluster wing
+      for (const ps of cluster.ships) {
+        drawBattleShipSprite(
+          ctx,
+          ps.sx,
+          ps.sy,
+          ps.screenAngle,
+          ps.shipClass,
+          ownerFaction.color,
+          ownerFaction.accent,
+          1,
+          camera.zoom,
+          nowSec,
+          false,
+          false
+        );
+      }
+
+      // 4. Compact ×N squadron count badge tucked beneath the cluster
+      const fontSize = Math.max(9, Math.round(10 * Math.min(1.15, Math.max(0.85, camera.zoom))));
+      const label =
+        isSelected || isHovered
+          ? `${SHIPS[cluster.shipClass].short} ×${cluster.count}`
+          : `×${cluster.count}`;
+      ctx.save();
+      ctx.font = `700 ${fontSize}px "Share Tech Mono", monospace`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const padX = 5;
+      const bw = ctx.measureText(label).width + padX * 2;
+      const bh = fontSize + 5;
+      const bx = cluster.badgeX - bw / 2;
+      const by = cluster.badgeY - bh / 2;
+      ctx.fillStyle = isSelected ? 'rgba(48, 34, 15, 0.94)' : 'rgba(7, 11, 16, 0.84)';
+      ctx.strokeStyle = isSelected ? '#f0a830' : isHovered ? '#38d6d6' : ownerFaction.color;
+      ctx.globalAlpha = isSelected || isHovered ? 1 : 0.86;
+      ctx.lineWidth = isSelected ? 1.5 : 1;
+      ctx.beginPath();
+      ctx.roundRect(bx, by, bw, bh, 3);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = isSelected ? '#fff3d6' : '#e2e8f0';
+      ctx.fillText(label, cluster.badgeX, cluster.badgeY + 0.5);
+      ctx.restore();
     }
   }
 

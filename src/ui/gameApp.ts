@@ -67,6 +67,8 @@ import {
 } from '../engine/demos';
 import { tickGame } from '../engine/simulation';
 import {
+  ORBITAL_SHIP_ORDER,
+  pickOrbitalShipAtScreen,
   renderColonySurface,
   screenToIsoTile,
   type ColonyCamera,
@@ -100,6 +102,8 @@ import {
   renderOutcomeOverlay,
   renderSaveLoadOverlay,
   renderSelectedBuildingCard,
+  renderSelectedOrbitalShipCard,
+  renderShipClassIconSvg,
   renderTetraCorpOverlay,
   renderTitleScreen,
   renderTrainingHubOverlay,
@@ -174,6 +178,8 @@ export class GameApp {
   private colonyAsteroidId: string | null = null;
   private selectedTile: { x: number; y: number } | null = null;
   private hoverTile: { x: number; y: number } | null = null;
+  private selectedOrbitalShipClass: ShipClass | null = null;
+  private hoverOrbitalShipClass: ShipClass | null = null;
   private buildMode: BuildingType | null = null;
   private targetMode: PendingTargetMode | null = null;
   private spyTargetAsteroidId: string | null = null;
@@ -198,6 +204,7 @@ export class GameApp {
   private toasts: ToastMessage[] = [];
   private nextToastId = 1;
   private lastFrameMs = 0;
+  private lastRenderNowSec = 0;
   private lastHudRefreshMs = 0;
   private rafId = 0;
   private lastOverlaySignature = '';
@@ -456,11 +463,21 @@ export class GameApp {
       const px = ev.clientX - rect.left;
       const py = ev.clientY - rect.top;
 
-      // Hover tile preview on desktop mouse in Colony view
-      if (this.activePointers.size === 0 && this.activeTab === 'colony') {
+      // Hover orbital ship or tile preview on desktop mouse in Colony view
+      if (this.activePointers.size === 0 && this.activeTab === 'colony' && ev.pointerType !== 'touch') {
         const ast = this.getActiveColony();
         if (ast) {
-          this.hoverTile = screenToIsoTile(px, py, ast.gridSize, rect.width, rect.height, this.colonyCam);
+          const hitOrbital = !this.buildMode
+            ? pickOrbitalShipAtScreen(ast, px, py, rect.width, rect.height, this.colonyCam, this.lastRenderNowSec, 6)
+            : null;
+          this.hoverOrbitalShipClass = hitOrbital;
+          if (hitOrbital) {
+            this.hoverTile = null;
+            canvas.style.cursor = 'pointer';
+          } else {
+            this.hoverTile = screenToIsoTile(px, py, ast.gridSize, rect.width, rect.height, this.colonyCam);
+            canvas.style.cursor = '';
+          }
         }
         return;
       }
@@ -521,6 +538,11 @@ export class GameApp {
 
     canvas.addEventListener('pointerup', handleEnd);
     canvas.addEventListener('pointercancel', handleEnd);
+    canvas.addEventListener('pointerleave', () => {
+      this.hoverTile = null;
+      this.hoverOrbitalShipClass = null;
+      canvas.style.cursor = '';
+    });
 
     canvas.addEventListener(
       'wheel',
@@ -624,28 +646,68 @@ export class GameApp {
     if (this.activeTab === 'colony') {
       const ast = this.getActiveColony();
       if (!ast) return;
-      const tile = screenToIsoTile(sx, sy, ast.gridSize, width, height, this.colonyCam);
-      if (!tile) {
+
+      const hitOrbitalShip = pickOrbitalShipAtScreen(
+        ast,
+        sx,
+        sy,
+        width,
+        height,
+        this.colonyCam,
+        this.lastRenderNowSec,
+        12
+      );
+
+      if (this.buildMode && ast.owner === 'player') {
+        const tile = screenToIsoTile(sx, sy, ast.gridSize, width, height, this.colonyCam);
+        if (tile) {
+          const res = placeBuilding(this.state, ast.id, this.buildMode, tile.x, tile.y, 'player');
+          this.notifyCommand(res);
+          if (res.ok) {
+            this.selectedTile = tile;
+            this.selectedOrbitalShipClass = null;
+            // Keep build mode active for rapid placement unless unique structure
+            if (BUILDINGS[this.buildMode].uniquePerAsteroid) {
+              this.buildMode = null;
+            }
+          }
+          this.renderAllUi(true);
+          return;
+        }
+        if (hitOrbitalShip) {
+          this.buildMode = null;
+          this.selectedTile = null;
+          this.selectedOrbitalShipClass = hitOrbitalShip;
+          this.mobileDrawerExpanded = true;
+          soundEngine.play('click');
+          this.renderAllUi(true);
+          return;
+        }
         this.selectedTile = null;
+        this.selectedOrbitalShipClass = null;
         this.renderAllUi(true);
         return;
       }
 
-      if (this.buildMode && ast.owner === 'player') {
-        const res = placeBuilding(this.state, ast.id, this.buildMode, tile.x, tile.y, 'player');
-        this.notifyCommand(res);
-        if (res.ok) {
-          this.selectedTile = tile;
-          // Keep build mode active for rapid placement unless unique structure
-          if (BUILDINGS[this.buildMode].uniquePerAsteroid) {
-            this.buildMode = null;
-          }
-        }
+      if (hitOrbitalShip) {
+        this.selectedOrbitalShipClass = hitOrbitalShip;
+        this.selectedTile = null;
+        this.mobileDrawerExpanded = true;
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+
+      const tile = screenToIsoTile(sx, sy, ast.gridSize, width, height, this.colonyCam);
+      if (!tile) {
+        this.selectedTile = null;
+        this.selectedOrbitalShipClass = null;
         this.renderAllUi(true);
         return;
       }
 
       this.selectedTile = tile;
+      this.selectedOrbitalShipClass = null;
       this.mobileDrawerExpanded = true;
       soundEngine.play('click');
       this.renderAllUi(true);
@@ -864,6 +926,8 @@ export class GameApp {
           this.selectedAsteroidId = id;
           this.selectedFleetId = null;
           this.selectedTile = null;
+          this.selectedOrbitalShipClass = null;
+          this.hoverOrbitalShipClass = null;
           this.buildMode = null;
           this.activeTab = 'colony';
           this.resetColonyCamera();
@@ -888,11 +952,31 @@ export class GameApp {
         this.colonyAsteroidId = next.id;
         this.selectedAsteroidId = next.id;
         this.selectedTile = null;
+        this.selectedOrbitalShipClass = null;
+        this.hoverOrbitalShipClass = null;
         this.resetColonyCamera();
         soundEngine.play('click');
         this.renderAllUi(true);
         return;
       }
+      case 'select-orbital-ship': {
+        const cls = el.dataset.ship as ShipClass | undefined;
+        if (!cls) return;
+        this.selectedOrbitalShipClass = this.selectedOrbitalShipClass === cls ? null : cls;
+        if (this.selectedOrbitalShipClass) {
+          this.selectedTile = null;
+          this.buildMode = null;
+          this.mobileDrawerExpanded = true;
+        }
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'clear-orbital-ship':
+        this.selectedOrbitalShipClass = null;
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
       case 'toggle-mobile-drawer':
         this.mobileDrawerExpanded = !this.mobileDrawerExpanded;
         this.renderMobileDrawer();
@@ -901,6 +985,8 @@ export class GameApp {
         this.selectedAsteroidId = null;
         this.selectedFleetId = null;
         this.selectedTile = null;
+        this.selectedOrbitalShipClass = null;
+        this.hoverOrbitalShipClass = null;
         this.buildMode = null;
         this.renderAllUi(true);
         return;
@@ -910,6 +996,8 @@ export class GameApp {
           this.activeTab = 'sector';
           this.selectedAsteroidId = ast.id;
           this.selectedFleetId = null;
+          this.selectedOrbitalShipClass = null;
+          this.hoverOrbitalShipClass = null;
           this.sectorCam.x = ast.x;
           this.sectorCam.y = ast.y;
           this.sectorCam.zoom = Math.max(0.8, this.sectorCam.zoom);
@@ -920,6 +1008,10 @@ export class GameApp {
       case 'select-build': {
         const type = el.dataset.type as BuildingType;
         this.buildMode = this.buildMode === type ? null : type;
+        if (this.buildMode) {
+          this.selectedOrbitalShipClass = null;
+          this.hoverOrbitalShipClass = null;
+        }
         soundEngine.play('click');
         this.renderAllUi(true);
         return;
@@ -1885,6 +1977,9 @@ export class GameApp {
     this.savedCampaignState = null;
     this.showTrainingHub = false;
     this.selectedFleetId = null;
+    this.selectedTile = null;
+    this.selectedOrbitalShipClass = null;
+    this.hoverOrbitalShipClass = null;
     this.fleetComposer = null;
     this.missileComposer = null;
     this.cargoComposer = null;
@@ -1908,12 +2003,17 @@ export class GameApp {
     if (tab !== 'sector') {
       this.targetMode = null;
     }
+    if (tab !== 'colony') {
+      this.selectedOrbitalShipClass = null;
+      this.hoverOrbitalShipClass = null;
+    }
     soundEngine.play('click');
     this.renderAllUi(true);
   }
 
   private openColonyView(): void {
     if (!this.state) return;
+    const prevColonyId = this.colonyAsteroidId;
     const selected = this.state.asteroids.find((a) => a.id === this.selectedAsteroidId);
     const selectedHasBattle = selected
       ? (this.state.battles ?? []).some(
@@ -1943,6 +2043,11 @@ export class GameApp {
       const home = getFactionColonies(this.state, 'player')[0];
       if (!home) return;
       this.colonyAsteroidId = home.id;
+    }
+    if (this.colonyAsteroidId !== prevColonyId) {
+      this.selectedTile = null;
+      this.selectedOrbitalShipClass = null;
+      this.hoverOrbitalShipClass = null;
     }
     this.activeTab = 'colony';
     this.targetMode = null;
@@ -2133,6 +2238,7 @@ export class GameApp {
 
   private drawCanvas(nowSec: number): void {
     if (!this.canvas || !this.ctx || !this.state) return;
+    this.lastRenderNowSec = nowSec;
     this.resizeCanvas();
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const width = this.canvas.width / dpr;
@@ -2149,6 +2255,10 @@ export class GameApp {
     if (this.activeTab === 'colony') {
       const ast = this.getActiveColony();
       if (ast) {
+        const activeOrbitalShip =
+          this.selectedOrbitalShipClass && (ast.stationedShips[this.selectedOrbitalShipClass] ?? 0) > 0
+            ? this.selectedOrbitalShipClass
+            : null;
         renderColonySurface(
           this.ctx,
           width,
@@ -2160,7 +2270,9 @@ export class GameApp {
           this.hoverTile,
           this.buildMode,
           nowSec,
-          demoActiveHighlight?.highlightTiles ?? []
+          demoActiveHighlight?.highlightTiles ?? [],
+          activeOrbitalShip,
+          this.hoverOrbitalShipClass
         );
       }
     } else {
@@ -2300,6 +2412,9 @@ export class GameApp {
     });
 
     if (this.activeTab === 'colony' && activeCol) {
+      if (this.selectedOrbitalShipClass && (activeCol.stationedShips[this.selectedOrbitalShipClass] ?? 0) <= 0) {
+        this.selectedOrbitalShipClass = null;
+      }
       const battleHere = (this.state.battles ?? []).find((b) => b.asteroidId === activeCol.id);
       const atkCnt = battleHere
         ? battleHere.ships.filter((s) => s.owner === battleHere.attackerFaction && s.hp > 0).length
@@ -2319,9 +2434,19 @@ export class GameApp {
               0
         );
       const incomingHere = (this.state.surfaceMissiles ?? []).filter((m) => m.asteroidId === activeCol.id);
-      const sig = `col:${activeCol.id}:${colonies.length}:${activeCol.powerProduced}/${activeCol.powerConsumed}:${battleHere?.id ?? 'none'}:${atkCnt}:${defCnt}:${canReinforceHere}:${incomingHere.length}:${hazardSig}`;
+
+      const availableShips = activeCol.owner
+        ? ORBITAL_SHIP_ORDER.filter((cls) => (activeCol.stationedShips[cls] ?? 0) > 0).map((cls) => ({
+            cls,
+            count: activeCol.stationedShips[cls] ?? 0,
+          }))
+        : [];
+      const orbitalSig = availableShips.map((item) => `${item.cls}=${item.count}`).join(',');
+      const sig = `col:${activeCol.id}:${activeCol.owner ?? 'none'}:${colonies.length}:${activeCol.powerProduced}/${activeCol.powerConsumed}:${battleHere?.id ?? 'none'}:${atkCnt}:${defCnt}:${canReinforceHere}:${incomingHere.length}:${hazardSig}:${orbitalSig}:${this.selectedOrbitalShipClass ?? 'none'}`;
       if (sig === this.lastStageControlsSig) return;
       this.lastStageControlsSig = sig;
+
+      const prevLegendScroll = el.querySelector('.orbital-legend-bar')?.scrollLeft ?? 0;
 
       const battleBar = battleHere
         ? (() => {
@@ -2342,17 +2467,46 @@ export class GameApp {
             </div>`
           : '';
 
+      const orbitalLegendHtml =
+        availableShips.length > 0 && activeCol.owner
+          ? (() => {
+              const ownerFaction = this.state!.factions[activeCol.owner];
+              const totalInOrbit = availableShips.reduce((sum, item) => sum + item.count, 0);
+              const chips = availableShips
+                .map(({ cls, count }) => {
+                  const def = SHIPS[cls];
+                  const active = this.selectedOrbitalShipClass === cls;
+                  return `<button class="orbital-legend-chip ${active ? 'selected' : ''}" data-action="select-orbital-ship" data-ship="${cls}" title="${escapeHtml(def.name)} (${count} in orbit)">
+                    ${renderShipClassIconSvg(cls, ownerFaction.color, ownerFaction.accent, 14)}
+                    <span class="orbital-chip-code">${def.short}</span>
+                    <strong class="orbital-chip-count">×${count}</strong>
+                  </button>`;
+                })
+                .join('');
+              return `<div class="orbital-legend-bar" role="region" aria-label="Ships in orbit">
+                <span class="orbital-legend-label">ORBIT <strong style="color:${ownerFaction.color}">${totalInOrbit}</strong></span>
+                ${chips}
+              </div>`;
+            })()
+          : '';
+
       el.innerHTML = `
-        <button class="btn btn-sm" data-action="open-tab" data-tab="sector">← SECTOR</button>
-        ${colonies.length > 1 ? `<button class="btn btn-sm btn-primary" data-action="cycle-colony">NEXT COLONY (${colonies.length})</button>` : ''}
-        <div class="stat-pill steel-panel">
-          <span class="stat-val amber">${escapeHtml(activeCol.name)}</span>
-          <span class="stat-label ${activeCol.powerProduced < activeCol.powerConsumed ? 'text-red' : 'text-cyan'}">${activeCol.powerProduced}/${activeCol.powerConsumed}MW</span>
+        <div class="stage-top-row">
+          <button class="btn btn-sm" data-action="open-tab" data-tab="sector">← SECTOR</button>
+          ${colonies.length > 1 ? `<button class="btn btn-sm btn-primary" data-action="cycle-colony">NEXT COLONY (${colonies.length})</button>` : ''}
+          <div class="stat-pill steel-panel">
+            <span class="stat-val amber">${escapeHtml(activeCol.name)}</span>
+            <span class="stat-label ${activeCol.powerProduced < activeCol.powerConsumed ? 'text-red' : 'text-cyan'}">${activeCol.powerProduced}/${activeCol.powerConsumed}MW</span>
+          </div>
+          ${hazardPill}
+          ${battleBar}
+          ${missileBar}
         </div>
-        ${hazardPill}
-        ${battleBar}
-        ${missileBar}
+        ${orbitalLegendHtml}
       `;
+
+      const legendEl = el.querySelector('.orbital-legend-bar');
+      if (legendEl && prevLegendScroll > 0) legendEl.scrollLeft = prevLegendScroll;
     } else {
       const sectorBadge =
         this.state.isDemoMode && this.activeDemo
@@ -2374,28 +2528,30 @@ export class GameApp {
       this.lastStageControlsSig = sig;
 
       el.innerHTML = `
-        <div class="stat-pill steel-panel">
-          <span class="stat-val">${escapeHtml(sectorBadge)}</span>
-          <span class="stat-label">${colonies.length} COL</span>
+        <div class="stage-top-row">
+          <div class="stat-pill steel-panel">
+            <span class="stat-val">${escapeHtml(sectorBadge)}</span>
+            <span class="stat-label">${colonies.length} COL</span>
+          </div>
+          ${hazardPill}
+          ${
+            firstBattle && firstBattleAst
+              ? `<button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${firstBattleAst.id}">⚔ WATCH BATTLE: ${escapeHtml(firstBattleAst.name)}</button>`
+              : ''
+          }
+          ${
+            firstMissile && firstMissileAst && firstMissileAst.id !== firstBattleAst?.id
+              ? `<button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${firstMissileAst.id}">▼ ${firstMissileAst.owner === 'player' ? 'WATCH DEFENSE' : 'WATCH STRIKE'}: ${escapeHtml(firstMissileAst.name)} (${playerSurfaceMissiles.filter((m) => m.asteroidId === firstMissileAst.id).length})</button>`
+              : ''
+          }
+          ${
+            convoyDocked
+              ? `<button class="btn btn-sm btn-green" data-action="open-tab" data-tab="tetracorp">CONVOY DOCKED (${convoySec}s)</button>`
+              : this.state.isDemoMode
+                ? ''
+                : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${convoySec}s</span></div>`
+          }
         </div>
-        ${hazardPill}
-        ${
-          firstBattle && firstBattleAst
-            ? `<button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${firstBattleAst.id}">⚔ WATCH BATTLE: ${escapeHtml(firstBattleAst.name)}</button>`
-            : ''
-        }
-        ${
-          firstMissile && firstMissileAst && firstMissileAst.id !== firstBattleAst?.id
-            ? `<button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${firstMissileAst.id}">▼ ${firstMissileAst.owner === 'player' ? 'WATCH DEFENSE' : 'WATCH STRIKE'}: ${escapeHtml(firstMissileAst.name)} (${playerSurfaceMissiles.filter((m) => m.asteroidId === firstMissileAst.id).length})</button>`
-            : ''
-        }
-        ${
-          convoyDocked
-            ? `<button class="btn btn-sm btn-green" data-action="open-tab" data-tab="tetracorp">CONVOY DOCKED (${convoySec}s)</button>`
-            : this.state.isDemoMode
-              ? ''
-              : `<div class="stat-pill steel-panel desktop-only"><span class="stat-label">CONVOY</span><span class="stat-val amber">${convoySec}s</span></div>`
-        }
       `;
     }
   }
@@ -2446,6 +2602,18 @@ export class GameApp {
       this.activeTab === 'colony'
         ? this.getActiveColony()
         : this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
+    if (
+      this.activeTab === 'colony' &&
+      activeAst &&
+      this.selectedOrbitalShipClass &&
+      (activeAst.stationedShips[this.selectedOrbitalShipClass] ?? 0) <= 0
+    ) {
+      this.selectedOrbitalShipClass = null;
+    }
+    const activeOrbitalShip =
+      this.activeTab === 'colony' && activeAst && this.selectedOrbitalShipClass
+        ? this.selectedOrbitalShipClass
+        : null;
     const selBld = activeAst && this.activeTab === 'colony' ? this.getSelectedBuilding(activeAst) : null;
     const battleHere = activeAst ? (this.state.battles ?? []).find((b) => b.asteroidId === activeAst.id) : null;
     const battleSig = battleHere ? `${battleHere.id}:${battleHere.ships.filter((s) => s.hp > 0).length}` : '0';
@@ -2465,7 +2633,7 @@ export class GameApp {
       .filter((a) => a.asteroidId === activeAst?.id)
       .map((a) => `${a.id}:${a.status}`)
       .join(',');
-    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${govSig}:${agentsSig}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
+    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${activeOrbitalShip ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${govSig}:${agentsSig}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
     if (!force && sig === this.lastSidePanelSig) return;
     this.lastSidePanelSig = sig;
 
@@ -2473,7 +2641,7 @@ export class GameApp {
 
     if (this.activeTab === 'colony') {
       if (!activeAst) return;
-      el.innerHTML = renderColonySidebar(this.state, activeAst, this.buildMode, selBld);
+      el.innerHTML = renderColonySidebar(this.state, activeAst, this.buildMode, selBld, activeOrbitalShip);
     } else {
       const colonies = getFactionColonies(this.state, 'player');
       el.innerHTML = `
@@ -2526,6 +2694,18 @@ export class GameApp {
       this.activeTab === 'colony'
         ? this.getActiveColony()
         : this.state.asteroids.find((a) => a.id === this.selectedAsteroidId) ?? null;
+    if (
+      this.activeTab === 'colony' &&
+      activeAst &&
+      this.selectedOrbitalShipClass &&
+      (activeAst.stationedShips[this.selectedOrbitalShipClass] ?? 0) <= 0
+    ) {
+      this.selectedOrbitalShipClass = null;
+    }
+    const activeOrbitalShip =
+      this.activeTab === 'colony' && activeAst && this.selectedOrbitalShipClass
+        ? this.selectedOrbitalShipClass
+        : null;
     const selBld = activeAst && this.activeTab === 'colony' ? this.getSelectedBuilding(activeAst) : null;
     const battleHere = activeAst ? (this.state.battles ?? []).find((b) => b.asteroidId === activeAst.id) : null;
     const battleSig = battleHere ? `${battleHere.id}:${battleHere.ships.filter((s) => s.hp > 0).length}` : '0';
@@ -2541,7 +2721,7 @@ export class GameApp {
     const govSig = activeAst
       ? `${activeAst.taxRate}:${Math.round(activeAst.crimeLevel)}:${Math.ceil(activeAst.plagueTimer)}:${activeAst.logisticsRole}:${Math.floor(totalOreInBag(activeAst.oreStock))}/${activeAst.oreCapacity}:${totalShipsInBag(activeAst.stationedShips)}:${totalMissilesInBag(activeAst.missiles)}`
       : '0';
-    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${govSig}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
+    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${activeOrbitalShip ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${govSig}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
 
     if (!force && sig === this.lastMobileDrawerSig) return;
     this.lastMobileDrawerSig = sig;
@@ -2572,9 +2752,12 @@ export class GameApp {
 
       const headInfo = this.buildMode
         ? `<span class="mono text-amber" style="font-size:12px;">BUILD: ${BUILDINGS[this.buildMode].name} — TAP TILE</span>`
-        : `<span class="mono" style="font-size:12px;">${escapeHtml(activeAst.name)} • POP ${Math.floor(activeAst.population)}/${activeAst.maxPopulation} • SHD ${Math.round(activeAst.shieldCurrent)}/${activeAst.shieldMax}</span>`;
+        : activeOrbitalShip
+          ? `<span class="mono text-amber" style="font-size:12px;">ORBIT: ${escapeHtml(SHIPS[activeOrbitalShip].name.toUpperCase())} ×${activeAst.stationedShips[activeOrbitalShip]}</span>`
+          : `<span class="mono" style="font-size:12px;">${escapeHtml(activeAst.name)} • POP ${Math.floor(activeAst.population)}/${activeAst.maxPopulation} • SHD ${Math.round(activeAst.shieldCurrent)}/${activeAst.shieldMax}</span>`;
 
-      const showBody = (selBld && this.mobileDrawerExpanded) || this.showMobileColonyOres;
+      const hasInspector = Boolean(activeOrbitalShip || selBld);
+      const showBody = (hasInspector && this.mobileDrawerExpanded) || this.showMobileColonyOres;
       const localOre = Math.floor(totalOreInBag(activeAst.oreStock));
 
       el.innerHTML = `
@@ -2584,7 +2767,7 @@ export class GameApp {
           <div class="row" style="gap:4px;flex-wrap:nowrap;">
             ${this.buildMode ? `<button class="btn btn-sm btn-danger" data-action="cancel-build">CANCEL</button>` : ''}
             <button class="btn btn-sm ${this.showMobileColonyOres ? 'btn-active' : ''}" data-action="toggle-mobile-colony-ores">ORES / GOV</button>
-            ${selBld ? `<button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'HIDE' : 'INFO'}</button>` : ''}
+            ${hasInspector ? `<button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'HIDE' : 'INFO'}</button>` : ''}
           </div>
         </div>
         ${
@@ -2627,7 +2810,13 @@ export class GameApp {
                       </div>`
                     : ''
                 }
-                ${selBld && this.mobileDrawerExpanded ? renderSelectedBuildingCard(this.state, activeAst, selBld) : ''}
+                ${
+                  activeOrbitalShip && this.mobileDrawerExpanded
+                    ? renderSelectedOrbitalShipCard(this.state, activeAst, activeOrbitalShip)
+                    : selBld && this.mobileDrawerExpanded
+                      ? renderSelectedBuildingCard(this.state, activeAst, selBld)
+                      : ''
+                }
               </div>`
             : ''
         }
