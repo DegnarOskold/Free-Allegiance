@@ -1,5 +1,22 @@
-import { GAME_VERSION } from '../data/catalog';
+import {
+  ALL_FACTION_IDS,
+  FACTION_TEMPLATES,
+  GAME_VERSION,
+  ORE_LIST,
+  ORES,
+  SHIP_CLASS_LIST,
+  WARHEAD_LIST,
+  emptyMissileBag,
+  emptyOreBag,
+  emptyShipBag,
+} from '../data/catalog';
 import { getFactionColonies } from './commands';
+import {
+  buildInitialAgentPool,
+  buildInitialDiplomacyMatrices,
+  recomputeColonyStats,
+  syncAllFactionOreStocks,
+} from './generator';
 import type { GameState, SaveSlotMeta } from '../types/game';
 
 const STORAGE_PREFIX = 'free_allegiance_save_v1_';
@@ -183,30 +200,128 @@ export function importSaveFromJson(raw: string): { ok: boolean; state?: GameStat
     ) {
       return { ok: false, message: 'Save file is corrupted or missing required sector data.' };
     }
-    // Ensure transient fields & newer optional defaults exist
+    // Ensure transient fields & v2 defaults exist for legacy save compatibility
     s.effects = [];
-    if (!Array.isArray(s.battles)) {
-      s.battles = [];
-    }
-    if (!Array.isArray(s.surfaceMissiles)) {
-      s.surfaceMissiles = [];
-    }
-    if (!Array.isArray(s.surfaceBeams)) {
-      s.surfaceBeams = [];
-    }
-    if (!Array.isArray(s.departingShips)) {
-      s.departingShips = [];
-    }
-    if (!Array.isArray(s.pendingProposals)) {
-      s.pendingProposals = [];
-    }
-    for (const f of Object.values(s.factions)) {
+    if (!Array.isArray(s.battles)) s.battles = [];
+    if (!Array.isArray(s.surfaceMissiles)) s.surfaceMissiles = [];
+    if (!Array.isArray(s.surfaceBeams)) s.surfaceBeams = [];
+    if (!Array.isArray(s.departingShips)) s.departingShips = [];
+    if (!Array.isArray(s.pendingProposals)) s.pendingProposals = [];
+    if (s.activeHazard === undefined) s.activeHazard = null;
+    if (typeof s.nextHazardTimer !== 'number') s.nextHazardTimer = 180;
+
+    // Backfill any newly added factions (krellian / zephyri) as inactive in v1 saves
+    for (const fid of ALL_FACTION_IDS) {
+      if (!s.factions[fid]) {
+        const tpl = FACTION_TEMPLATES[fid];
+        s.factions[fid] = {
+          id: fid,
+          name: tpl.name,
+          species: tpl.species,
+          color: tpl.color,
+          accent: tpl.accent,
+          personality: tpl.personality,
+          preferredOre: tpl.preferredOre,
+          alive: false,
+          credits: 0,
+          oreStock: emptyOreBag(),
+          blueprints: [],
+          relationToPlayer: tpl.initialRelation,
+          treatyWithPlayer: 'neutral',
+          treatyCooldownDays: 0,
+          giftCooldownDays: 0,
+          proposalCooldownDays: 0,
+          aiActionTimer: 30,
+          spyCooldown: 40,
+        };
+      }
+      const f = s.factions[fid];
+      if (!f.preferredOre) f.preferredOre = FACTION_TEMPLATES[fid].preferredOre;
       if (typeof f.giftCooldownDays !== 'number') f.giftCooldownDays = 0;
       if (typeof f.proposalCooldownDays !== 'number') f.proposalCooldownDays = 0;
+      if (!f.oreStock) f.oreStock = emptyOreBag();
+      for (const ore of ORE_LIST) {
+        if (typeof f.oreStock[ore] !== 'number') f.oreStock[ore] = 0;
+      }
     }
-    if (s.market.convoyCycleDuration === 72) {
-      s.market.convoyCycleDuration = 240;
-      s.market.convoyDockedDuration = 48;
+
+    if (!s.relationsMatrix || !s.treatiesMatrix) {
+      const mats = buildInitialDiplomacyMatrices(s.factions);
+      s.relationsMatrix = mats.relationsMatrix;
+      s.treatiesMatrix = mats.treatiesMatrix;
+    }
+
+    if (!Array.isArray(s.agents)) {
+      s.agents = buildInitialAgentPool((prefix) => `${prefix}_${s.nextEntityId++}`);
+    }
+
+    // Backfill per-asteroid v2 properties (migrate legacy global oreStock to first owned colony!)
+    const migratedFaction = new Set<string>();
+    for (const ast of s.asteroids) {
+      if (!ast.oreDeposits) ast.oreDeposits = emptyOreBag();
+      if (!ast.oreRichness) ast.oreRichness = emptyOreBag();
+      for (const ore of ORE_LIST) {
+        if (typeof ast.oreDeposits[ore] !== 'number') ast.oreDeposits[ore] = 120;
+        if (typeof ast.oreRichness[ore] !== 'number') ast.oreRichness[ore] = 0.6;
+      }
+      if (!ast.oreStock) {
+        ast.oreStock = emptyOreBag();
+        if (ast.owner && !migratedFaction.has(ast.owner)) {
+          migratedFaction.add(ast.owner);
+          const fStock = s.factions[ast.owner]?.oreStock;
+          if (fStock) {
+            for (const ore of ORE_LIST) ast.oreStock[ore] = fStock[ore] ?? 0;
+          }
+        }
+      } else {
+        for (const ore of ORE_LIST) {
+          if (typeof ast.oreStock[ore] !== 'number') ast.oreStock[ore] = 0;
+        }
+      }
+      if (!ast.logisticsRole) ast.logisticsRole = ast.owner ? 'depot' : 'balanced';
+      if (typeof ast.taxRate !== 'number') ast.taxRate = 10;
+      if (typeof ast.crimeLevel !== 'number') ast.crimeLevel = 0;
+      if (typeof ast.plagueTimer !== 'number') ast.plagueTimer = 0;
+
+      const shipBag = emptyShipBag();
+      for (const cls of SHIP_CLASS_LIST) {
+        shipBag[cls] = (ast.stationedShips as Partial<Record<string, number>>)?.[cls] ?? 0;
+      }
+      ast.stationedShips = shipBag;
+
+      const mslBag = emptyMissileBag();
+      for (const wh of WARHEAD_LIST) {
+        mslBag[wh] = (ast.missiles as Partial<Record<string, number>>)?.[wh] ?? 0;
+      }
+      ast.missiles = mslBag;
+      recomputeColonyStats(ast);
+    }
+    syncAllFactionOreStocks(s);
+
+    for (const ore of ORE_LIST) {
+      if (typeof s.market.prices[ore] !== 'number') s.market.prices[ore] = ORES[ore].basePrice;
+      if (typeof s.market.trends[ore] !== 'number') s.market.trends[ore] = 0;
+    }
+    if (s.market.convoyCycleDuration === 72 || s.market.convoyCycleDuration === 240) {
+      s.market.convoyCycleDuration = 480;
+      s.market.convoyDockedDuration = 96;
+    }
+    if (!s.stats) {
+      s.stats = {
+        asteroidsColonized: 1,
+        missilesLaunched: 0,
+        missilesIntercepted: 0,
+        shipsBuilt: 0,
+        enemyColoniesCaptured: 0,
+        asteroidImpacts: 0,
+        espionageSuccesses: 0,
+        oreSoldValue: 0,
+        oreShuttled: 0,
+        deepSpaceSkirmishes: 0,
+      };
+    } else {
+      if (typeof s.stats.oreShuttled !== 'number') s.stats.oreShuttled = 0;
+      if (typeof s.stats.deepSpaceSkirmishes !== 'number') s.stats.deepSpaceSkirmishes = 0;
     }
     if (!s.settings) {
       s.settings = {
@@ -215,7 +330,10 @@ export function importSaveFromJson(raw: string): { ok: boolean; state?: GameStat
         autoPauseOnDiplomacy: false,
         showVelocityVectors: true,
         showTerritoryRings: true,
+        showSensorRings: true,
       };
+    } else if (typeof s.settings.showSensorRings !== 'boolean') {
+      s.settings.showSensorRings = true;
     }
     return {
       ok: true,

@@ -1,20 +1,39 @@
 import { soundEngine } from '../audio/soundEngine';
-import { BUILDING_ORDER, BUILDINGS, WARHEADS } from '../data/catalog';
 import {
+  BUILDING_ORDER,
+  BUILDINGS,
+  ORE_LIST,
+  SHIPS,
+  WARHEAD_LIST,
+  WARHEADS,
+  emptyMissileBag,
+  emptyOreBag,
+  emptyShipBag,
+  totalMissilesInBag,
+  totalOreInBag,
+  totalShipsInBag,
+} from '../data/catalog';
+import {
+  assignAgent,
+  buyAlienBlueprint,
   buyBlueprint,
   clearAsteroidThruster,
   demolishBuilding,
   dismissAdvisor,
+  dismissAgent,
+  dispatchCargoShuttle,
   dispatchFleet,
   executeEspionage,
   getFactionColonies,
   getPlayerNetIncomePerDay,
   hireAdvisor,
+  hireAgent,
   launchMissile,
   launchMissileWave,
   placeBuilding,
   queueMissile,
   queueShip,
+  ransomAgent,
   redirectFleet,
   repairBuilding,
   respondDiplomaticMessage,
@@ -23,8 +42,11 @@ import {
   sellOre,
   sendDiplomaticProposal,
   setAsteroidThrusterTarget,
+  setColonyLogisticsRole,
+  setColonyTaxRate,
   summonEmergencyConvoy,
   toggleBuildingEnabled,
+  tradeWithAlien,
   type CommandResult,
 } from '../engine/commands';
 import { createNewGame } from '../engine/generator';
@@ -59,8 +81,10 @@ import {
 } from '../render/sectorRenderer';
 import {
   escapeHtml,
+  renderAlienTradeModal,
   renderAsteroidInspector,
   renderAsteroidMineralsPanel,
+  renderCargoComposerModal,
   renderColonySidebar,
   renderDemoBriefingModal,
   renderDemoHudBar,
@@ -79,6 +103,7 @@ import {
   renderTetraCorpOverlay,
   renderTitleScreen,
   renderTrainingHubOverlay,
+  type CargoComposerDraft,
   type FleetComposerDraft,
   type MissileSalvoDraft,
 } from './overlays';
@@ -95,6 +120,9 @@ import type {
   FactionId,
   GameSpeed,
   GameState,
+  LogisticsRole,
+  MissileChassis,
+  OreBag,
   OreType,
   SectorSize,
   ShipClass,
@@ -106,8 +134,10 @@ type ActiveTab = 'sector' | 'colony' | 'tetracorp' | 'diplomacy' | 'fleets' | 'l
 interface PendingTargetMode extends TargetModeOverlay {
   warhead?: WarheadType;
   warheads?: Record<WarheadType, number>;
+  chassis?: MissileChassis;
   mission?: 'scout' | 'colonize' | 'attack' | 'reinforce';
   ships?: Record<ShipClass, number>;
+  cargo?: OreBag;
 }
 
 interface ToastMessage {
@@ -137,6 +167,8 @@ export class GameApp {
   private pendingDiploModal: { factionId: FactionId; action: DiplomaticActionType } | null = null;
   private fleetComposer: FleetComposerDraft | null = null;
   private missileComposer: MissileSalvoDraft | null = null;
+  private cargoComposer: CargoComposerDraft | null = null;
+  private alienTradeFactionId: FactionId | null = null;
   private selectedAsteroidId: string | null = null;
   private selectedFleetId: string | null = null;
   private colonyAsteroidId: string | null = null;
@@ -277,12 +309,20 @@ export class GameApp {
       this.handleAction(action, target);
     });
 
-    // Dropdown changes (espionage target & fleet/missile composer origin/target selects)
+    // Dropdown changes (espionage target, agent assignment, & fleet/missile/cargo composer selects)
     this.root.addEventListener('change', (ev) => {
       const el = ev.target as HTMLElement | null;
       if (!el) return;
       if (el.id === 'spy-target-select') {
         this.spyTargetAsteroidId = (el as HTMLSelectElement).value;
+        this.renderOverlay(true);
+      } else if (el.classList.contains('agent-assign-select') && this.state) {
+        const agentId = el.dataset.agent;
+        const targetId = (el as HTMLSelectElement).value;
+        if (agentId && targetId) {
+          this.notifyCommand(assignAgent(this.state, agentId, targetId));
+          this.renderAllUi(true);
+        }
       } else if (el.id === 'fleet-draft-origin' && this.fleetComposer && this.state) {
         const nextOriginId = (el as HTMLSelectElement).value;
         this.fleetComposer.fromAsteroidId = nextOriginId;
@@ -301,6 +341,10 @@ export class GameApp {
         const val = (el as HTMLSelectElement).value;
         this.missileComposer.targetAsteroidId = val || null;
         this.renderModals();
+      } else if (el.id === 'cargo-draft-target' && this.cargoComposer) {
+        const val = (el as HTMLSelectElement).value;
+        this.cargoComposer.targetAsteroidId = val || null;
+        this.renderModals();
       }
     });
 
@@ -315,6 +359,8 @@ export class GameApp {
         this.pendingDiploModal ||
         this.fleetComposer ||
         this.missileComposer ||
+        this.cargoComposer ||
+        this.alienTradeFactionId ||
         this.activeDemo?.briefingOpen
       ) {
         if (ev.key === 'Escape') {
@@ -324,6 +370,8 @@ export class GameApp {
           this.pendingDiploModal = null;
           this.fleetComposer = null;
           this.missileComposer = null;
+          this.cargoComposer = null;
+          this.alienTradeFactionId = null;
           this.renderModals();
         }
         return;
@@ -340,6 +388,8 @@ export class GameApp {
         this.setSpeed(4);
       } else if (ev.key === '4') {
         this.setSpeed(8);
+      } else if (ev.key === '5') {
+        this.setSpeed(16);
       } else if (ev.key.toLowerCase() === 'm') {
         this.openTab('sector');
       } else if (ev.key.toLowerCase() === 'c') {
@@ -500,7 +550,7 @@ export class GameApp {
 
       const hit = pickAsteroidAtScreen(this.state, sx, sy, width, height, this.sectorCam, 18);
 
-      // Handle missile, fleet, or redirect target selection
+      // Handle missile, fleet, cargo, or redirect target selection
       if (this.targetMode && hit) {
         if (this.targetMode.kind === 'redirect' && this.targetMode.fleetId) {
           const res = redirectFleet(this.state, this.targetMode.fleetId, hit.id, 'player');
@@ -509,10 +559,24 @@ export class GameApp {
           this.renderAllUi(true);
           return;
         }
+        if (this.targetMode.kind === 'cargo' && this.targetMode.fromAsteroidId && this.targetMode.cargo) {
+          const res = dispatchCargoShuttle(
+            this.state,
+            this.targetMode.fromAsteroidId,
+            hit.id,
+            this.targetMode.cargo,
+            'player'
+          );
+          this.notifyCommand(res);
+          this.targetMode = null;
+          this.renderAllUi(true);
+          return;
+        }
         if (this.targetMode.kind === 'missile' && this.targetMode.fromAsteroidId) {
+          const ch = this.targetMode.chassis ?? 'standard';
           const res = this.targetMode.warheads
-            ? launchMissileWave(this.state, this.targetMode.fromAsteroidId, hit.id, this.targetMode.warheads, 'player')
-            : launchMissile(this.state, this.targetMode.fromAsteroidId, hit.id, this.targetMode.warhead ?? 'standard', 'player');
+            ? launchMissileWave(this.state, this.targetMode.fromAsteroidId, hit.id, this.targetMode.warheads, 'player', ch)
+            : launchMissile(this.state, this.targetMode.fromAsteroidId, hit.id, this.targetMode.warhead ?? 'standard', 'player', ch);
           this.notifyCommand(res);
           this.targetMode = null;
           this.renderAllUi(true);
@@ -523,24 +587,7 @@ export class GameApp {
           if (from) {
             const mission = this.targetMode.mission ?? 'attack';
             const ships: Partial<Record<ShipClass, number>> =
-              this.targetMode.ships ??
-              (mission === 'scout'
-                ? { scout: 1 }
-                : mission === 'colonize'
-                  ? { colony_ship: 1, interceptor: Math.min(1, from.stationedShips.interceptor) }
-                  : mission === 'reinforce'
-                    ? {
-                        interceptor: from.stationedShips.interceptor,
-                        frigate: from.stationedShips.frigate,
-                        scout:
-                          from.stationedShips.interceptor + from.stationedShips.frigate === 0
-                            ? from.stationedShips.scout
-                            : 0,
-                      }
-                    : {
-                        interceptor: from.stationedShips.interceptor,
-                        frigate: from.stationedShips.frigate,
-                      });
+              this.targetMode.ships ?? this.buildDefaultShipSelection(from.id, mission);
             const res = dispatchFleet(this.state, from.id, hit.id, mission, ships, 'player');
             this.notifyCommand(res);
           }
@@ -673,6 +720,8 @@ export class GameApp {
           this.selectedFleetId = null;
           this.fleetComposer = null;
           this.missileComposer = null;
+          this.cargoComposer = null;
+          this.alienTradeFactionId = null;
           const home = getFactionColonies(this.state, 'player')[0] ?? this.state.asteroids[0];
           this.selectedAsteroidId = home?.id ?? null;
           this.colonyAsteroidId = home?.id ?? null;
@@ -730,6 +779,8 @@ export class GameApp {
         this.selectedFleetId = null;
         this.fleetComposer = null;
         this.missileComposer = null;
+        this.cargoComposer = null;
+        this.alienTradeFactionId = null;
         this.state = this.savedCampaignState;
         this.showTrainingHub = true;
         soundEngine.play('click');
@@ -753,6 +804,8 @@ export class GameApp {
         this.selectedFleetId = null;
         this.fleetComposer = null;
         this.missileComposer = null;
+        this.cargoComposer = null;
+        this.alienTradeFactionId = null;
         this.targetMode = null;
         this.buildMode = null;
         this.renderAllUi(true);
@@ -900,15 +953,14 @@ export class GameApp {
         const fromId = el.dataset.id!;
         const from = this.state.asteroids.find((a) => a.id === fromId);
         if (!from) return;
-        const totalMsl =
-          from.missiles.standard + from.missiles.emp + from.missiles.cluster + from.missiles.nuclear;
-        if (totalMsl <= 0) {
+        if (totalMissilesInBag(from.missiles) <= 0) {
           this.pushToast('No Missiles Ready', 'Fabricate warheads inside a Missile Silo first.', 'warning');
           return;
         }
         this.missileComposer = {
           fromAsteroidId: fromId,
           targetAsteroidId: null,
+          chassis: 'standard',
           warheads: this.buildDefaultMissileSelection(fromId),
         };
         soundEngine.play('click');
@@ -974,7 +1026,7 @@ export class GameApp {
         const origin = this.state.asteroids.find((a) => a.id === this.fleetComposer!.fromAsteroidId);
         if (!origin) return;
         const cur = this.fleetComposer.ships[cls] ?? 0;
-        this.fleetComposer.ships[cls] = Math.max(0, Math.min(origin.stationedShips[cls], cur + delta));
+        this.fleetComposer.ships[cls] = Math.max(0, Math.min(origin.stationedShips[cls] ?? 0, cur + delta));
         soundEngine.play('click');
         this.renderModals();
         return;
@@ -985,7 +1037,7 @@ export class GameApp {
         const val = Number(el.dataset.val ?? 0);
         const origin = this.state.asteroids.find((a) => a.id === this.fleetComposer!.fromAsteroidId);
         if (!origin) return;
-        this.fleetComposer.ships[cls] = Math.max(0, Math.min(origin.stationedShips[cls], val));
+        this.fleetComposer.ships[cls] = Math.max(0, Math.min(origin.stationedShips[cls] ?? 0, val));
         soundEngine.play('click');
         this.renderModals();
         return;
@@ -1001,7 +1053,7 @@ export class GameApp {
       }
       case 'fleet-draft-clear': {
         if (!this.fleetComposer) return;
-        this.fleetComposer.ships = { scout: 0, colony_ship: 0, interceptor: 0, frigate: 0 };
+        this.fleetComposer.ships = emptyShipBag();
         soundEngine.play('click');
         this.renderModals();
         return;
@@ -1010,8 +1062,7 @@ export class GameApp {
         if (!this.fleetComposer) return;
         const draft = this.fleetComposer;
         const origin = this.state.asteroids.find((a) => a.id === draft.fromAsteroidId);
-        const total =
-          draft.ships.scout + draft.ships.colony_ship + draft.ships.interceptor + draft.ships.frigate;
+        const total = totalShipsInBag(draft.ships);
         if (!origin || total <= 0) return;
         this.fleetComposer = null;
         this.activeTab = 'sector';
@@ -1051,6 +1102,13 @@ export class GameApp {
         soundEngine.play('click');
         this.renderModals();
         return;
+      case 'missile-draft-chassis': {
+        if (!this.missileComposer) return;
+        this.missileComposer.chassis = el.dataset.chassis as MissileChassis;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      }
       case 'missile-draft-step': {
         if (!this.missileComposer) return;
         const wh = el.dataset.warhead as WarheadType;
@@ -1058,7 +1116,7 @@ export class GameApp {
         const origin = this.state.asteroids.find((a) => a.id === this.missileComposer!.fromAsteroidId);
         if (!origin) return;
         const cur = this.missileComposer.warheads[wh] ?? 0;
-        this.missileComposer.warheads[wh] = Math.max(0, Math.min(origin.missiles[wh], cur + delta));
+        this.missileComposer.warheads[wh] = Math.max(0, Math.min(origin.missiles[wh] ?? 0, cur + delta));
         soundEngine.play('click');
         this.renderModals();
         return;
@@ -1069,7 +1127,7 @@ export class GameApp {
         const val = Number(el.dataset.val ?? 0);
         const origin = this.state.asteroids.find((a) => a.id === this.missileComposer!.fromAsteroidId);
         if (!origin) return;
-        this.missileComposer.warheads[wh] = Math.max(0, Math.min(origin.missiles[wh], val));
+        this.missileComposer.warheads[wh] = Math.max(0, Math.min(origin.missiles[wh] ?? 0, val));
         soundEngine.play('click');
         this.renderModals();
         return;
@@ -1085,7 +1143,7 @@ export class GameApp {
       }
       case 'missile-draft-clear': {
         if (!this.missileComposer) return;
-        this.missileComposer.warheads = { standard: 0, emp: 0, cluster: 0, nuclear: 0 };
+        this.missileComposer.warheads = emptyMissileBag();
         soundEngine.play('click');
         this.renderModals();
         return;
@@ -1094,14 +1152,14 @@ export class GameApp {
         if (!this.missileComposer) return;
         const draft = this.missileComposer;
         const origin = this.state.asteroids.find((a) => a.id === draft.fromAsteroidId);
-        const total =
-          draft.warheads.standard + draft.warheads.emp + draft.warheads.cluster + draft.warheads.nuclear;
+        const total = totalMissilesInBag(draft.warheads);
         if (!origin || total <= 0) return;
         this.missileComposer = null;
         this.activeTab = 'sector';
         this.targetMode = {
           kind: 'missile',
           fromAsteroidId: origin.id,
+          chassis: draft.chassis,
           warheads: { ...draft.warheads },
           label: `Tap target asteroid to fire ${total}-missile wave from ${origin.name}`,
         };
@@ -1118,7 +1176,8 @@ export class GameApp {
           draft.fromAsteroidId,
           targetId,
           draft.warheads,
-          'player'
+          'player',
+          draft.chassis
         );
         this.notifyCommand(res);
         if (res.ok) {
@@ -1128,6 +1187,167 @@ export class GameApp {
         this.renderAllUi(true);
         return;
       }
+      case 'open-cargo-composer': {
+        const fromId = el.dataset.id!;
+        const origin = this.state.asteroids.find((a) => a.id === fromId && a.owner === 'player');
+        if (!origin) return;
+        const otherColonies = getFactionColonies(this.state, 'player').filter((c) => c.id !== fromId);
+        if (otherColonies.length === 0) {
+          this.pushToast('Need Second Colony', 'Establish a second colony to run inter-asteroid cargo shuttles.', 'warning');
+          return;
+        }
+        if ((origin.stationedShips.freighter ?? 0) <= 0) {
+          this.pushToast('No Cargo Freighter', `Build or station a Cargo Freighter at ${origin.name} first.`, 'warning');
+          return;
+        }
+        const defaultTarget = otherColonies.find((c) => c.logisticsRole === 'depot') ?? otherColonies[0];
+        this.cargoComposer = {
+          fromAsteroidId: fromId,
+          targetAsteroidId: defaultTarget?.id ?? null,
+          cargo: this.buildDefaultCargoSelection(fromId),
+        };
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      }
+      case 'close-cargo-composer':
+        this.cargoComposer = null;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'cargo-draft-step': {
+        if (!this.cargoComposer) return;
+        const ore = el.dataset.ore as OreType;
+        const delta = Number(el.dataset.delta ?? 0);
+        const origin = this.state.asteroids.find((a) => a.id === this.cargoComposer!.fromAsteroidId);
+        if (!origin) return;
+        const avail = Math.floor(origin.oreStock[ore] ?? 0);
+        const cur = Math.floor(this.cargoComposer.cargo[ore] ?? 0);
+        this.cargoComposer.cargo[ore] = Math.max(0, Math.min(avail, cur + delta));
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      }
+      case 'cargo-draft-set': {
+        if (!this.cargoComposer) return;
+        const ore = el.dataset.ore as OreType;
+        const val = Number(el.dataset.val ?? 0);
+        const origin = this.state.asteroids.find((a) => a.id === this.cargoComposer!.fromAsteroidId);
+        if (!origin) return;
+        const avail = Math.floor(origin.oreStock[ore] ?? 0);
+        this.cargoComposer.cargo[ore] = Math.max(0, Math.min(avail, val));
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      }
+      case 'cargo-draft-max': {
+        if (!this.cargoComposer) return;
+        this.cargoComposer.cargo = this.buildDefaultCargoSelection(this.cargoComposer.fromAsteroidId);
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      }
+      case 'cargo-draft-clear': {
+        if (!this.cargoComposer) return;
+        this.cargoComposer.cargo = emptyOreBag();
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      }
+      case 'cargo-draft-pick-map': {
+        if (!this.cargoComposer) return;
+        const draft = this.cargoComposer;
+        const origin = this.state.asteroids.find((a) => a.id === draft.fromAsteroidId);
+        const total = Math.floor(totalOreInBag(draft.cargo));
+        if (!origin || total <= 0) return;
+        this.cargoComposer = null;
+        this.activeTab = 'sector';
+        this.targetMode = {
+          kind: 'cargo',
+          fromAsteroidId: origin.id,
+          cargo: { ...draft.cargo },
+          label: `Tap destination colony for Cargo Shuttle (${total}u ore from ${origin.name})`,
+        };
+        soundEngine.play('click');
+        this.renderAllUi(true);
+        return;
+      }
+      case 'cargo-draft-launch': {
+        const draft = this.cargoComposer;
+        if (!draft || !draft.targetAsteroidId) return;
+        const res = dispatchCargoShuttle(
+          this.state,
+          draft.fromAsteroidId,
+          draft.targetAsteroidId,
+          draft.cargo,
+          'player'
+        );
+        this.notifyCommand(res);
+        if (res.ok) {
+          this.cargoComposer = null;
+          if (this.activeTab === 'fleets') this.activeTab = 'sector';
+        }
+        this.renderAllUi(true);
+        return;
+      }
+      case 'set-tax-rate': {
+        const id = el.dataset.id!;
+        const val = Number(el.dataset.rate ?? el.dataset.val ?? 10);
+        this.notifyCommand(setColonyTaxRate(this.state, id, val));
+        this.renderAllUi(true);
+        return;
+      }
+      case 'set-logistics-role': {
+        const id = el.dataset.id!;
+        const role = el.dataset.role as LogisticsRole;
+        this.notifyCommand(setColonyLogisticsRole(this.state, id, role));
+        this.renderAllUi(true);
+        return;
+      }
+      case 'hire-agent':
+        this.notifyCommand(hireAgent(this.state, el.dataset.agent!));
+        this.renderAllUi(true);
+        return;
+      case 'ransom-agent':
+        this.notifyCommand(ransomAgent(this.state, el.dataset.agent!));
+        this.renderAllUi(true);
+        return;
+      case 'dismiss-agent':
+        this.notifyCommand(dismissAgent(this.state, el.dataset.agent!));
+        this.renderAllUi(true);
+        return;
+      case 'open-alien-trade':
+        this.alienTradeFactionId = el.dataset.faction as FactionId;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'close-alien-trade':
+        this.alienTradeFactionId = null;
+        soundEngine.play('click');
+        this.renderModals();
+        return;
+      case 'alien-trade-ore':
+        this.notifyCommand(
+          tradeWithAlien(
+            this.state,
+            el.dataset.faction as FactionId,
+            el.dataset.dir as 'sell' | 'buy',
+            el.dataset.ore as OreType,
+            Number(el.dataset.amt ?? 10)
+          )
+        );
+        this.renderAllUi(true);
+        return;
+      case 'alien-buy-blueprint':
+        this.notifyCommand(
+          buyAlienBlueprint(
+            this.state,
+            el.dataset.faction as FactionId,
+            el.dataset.bp as BlueprintId
+          )
+        );
+        this.renderAllUi(true);
+        return;
       case 'start-thruster-target': {
         const fromId = el.dataset.id!;
         const from = this.state.asteroids.find((a) => a.id === fromId);
@@ -1182,7 +1402,7 @@ export class GameApp {
         const origin = getFactionColonies(this.state, 'player').find(
           (c) =>
             c.buildings.some((b) => b.type === 'missile_silo' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0) &&
-            c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear > 0
+            totalMissilesInBag(c.missiles) > 0
         );
         if (!origin) {
           this.pushToast('No Missiles Ready', 'Fabricate warheads inside an online Missile Silo.', 'warning');
@@ -1191,6 +1411,7 @@ export class GameApp {
         this.missileComposer = {
           fromAsteroidId: origin.id,
           targetAsteroidId: targetId,
+          chassis: 'standard',
           warheads: this.buildDefaultMissileSelection(origin.id),
         };
         soundEngine.play('click');
@@ -1199,16 +1420,17 @@ export class GameApp {
       }
       case 'quick-attack': {
         const targetId = el.dataset.id!;
+        const combatPower = (c: Asteroid) =>
+          c.stationedShips.interceptor +
+          c.stationedShips.bomber * 2 +
+          c.stationedShips.frigate * 3 +
+          c.stationedShips.cruiser * 6 +
+          c.stationedShips.assault_pod * 1.5;
         const origin = getFactionColonies(this.state, 'player')
-          .filter((c) => c.stationedShips.interceptor + c.stationedShips.frigate > 0)
-          .sort(
-            (a, b) =>
-              b.stationedShips.interceptor +
-              b.stationedShips.frigate * 3 -
-              (a.stationedShips.interceptor + a.stationedShips.frigate * 3)
-          )[0];
+          .filter((c) => combatPower(c) > 0)
+          .sort((a, b) => combatPower(b) - combatPower(a))[0];
         if (!origin) {
-          this.pushToast('No Strike Fleet', 'Build Interceptors or Frigates in a Shipyard.', 'warning');
+          this.pushToast('No Strike Fleet', 'Build warships in an Orbital Shipyard first.', 'warning');
           return;
         }
         this.fleetComposer = {
@@ -1223,18 +1445,15 @@ export class GameApp {
       }
       case 'quick-reinforce': {
         const targetId = el.dataset.id!;
+        const combatPower = (c: Asteroid) =>
+          c.stationedShips.interceptor +
+          c.stationedShips.bomber * 2 +
+          c.stationedShips.frigate * 3 +
+          c.stationedShips.cruiser * 6 +
+          c.stationedShips.assault_pod;
         const origin = getFactionColonies(this.state, 'player')
-          .filter(
-            (c) =>
-              c.id !== targetId &&
-              c.stationedShips.scout + c.stationedShips.colony_ship + c.stationedShips.interceptor + c.stationedShips.frigate > 0
-          )
-          .sort(
-            (a, b) =>
-              b.stationedShips.interceptor +
-              b.stationedShips.frigate * 3 -
-              (a.stationedShips.interceptor + a.stationedShips.frigate * 3)
-          )[0];
+          .filter((c) => c.id !== targetId && totalShipsInBag(c.stationedShips) > 0)
+          .sort((a, b) => combatPower(b) - combatPower(a))[0];
         if (!origin) {
           this.pushToast(
             'No Reserve Ships',
@@ -1378,6 +1597,8 @@ export class GameApp {
     this.selectedFleetId = null;
     this.fleetComposer = null;
     this.missileComposer = null;
+    this.cargoComposer = null;
+    this.alienTradeFactionId = null;
     this.state = createNewGame({
       difficulty: this.newDifficulty,
       sectorSize: this.newSectorSize,
@@ -1412,6 +1633,8 @@ export class GameApp {
     this.selectedFleetId = null;
     this.fleetComposer = null;
     this.missileComposer = null;
+    this.cargoComposer = null;
+    this.alienTradeFactionId = null;
     this.targetMode = null;
     this.buildMode = null;
     this.selectedTile = null;
@@ -1436,40 +1659,70 @@ export class GameApp {
     mission: 'scout' | 'colonize' | 'attack' | 'reinforce'
   ): Record<ShipClass, number> {
     const ast = this.state?.asteroids.find((a) => a.id === asteroidId);
-    const s = ast?.stationedShips ?? { scout: 0, colony_ship: 0, interceptor: 0, frigate: 0 };
+    const s = ast?.stationedShips ?? emptyShipBag();
+    const res = emptyShipBag();
     if (mission === 'scout') {
-      return { scout: Math.min(1, s.scout), colony_ship: 0, interceptor: 0, frigate: 0 };
+      res.scout = Math.min(1, s.scout ?? 0);
+      return res;
     }
     if (mission === 'colonize') {
-      return {
-        scout: 0,
-        colony_ship: Math.min(1, s.colony_ship),
-        interceptor: Math.min(1, s.interceptor),
-        frigate: 0,
-      };
+      res.colony_ship = Math.min(1, s.colony_ship ?? 0);
+      res.interceptor = Math.min(1, s.interceptor ?? 0);
+      return res;
     }
     if (mission === 'attack') {
-      return { scout: 0, colony_ship: 0, interceptor: s.interceptor, frigate: s.frigate };
+      res.interceptor = s.interceptor ?? 0;
+      res.bomber = s.bomber ?? 0;
+      res.frigate = s.frigate ?? 0;
+      res.cruiser = s.cruiser ?? 0;
+      res.assault_pod = s.assault_pod ?? 0;
+      return res;
     }
     // Reinforce: prefer warships if present, otherwise include stationed support craft
-    if (s.interceptor + s.frigate > 0) {
-      return { scout: 0, colony_ship: 0, interceptor: s.interceptor, frigate: s.frigate };
+    const warships = (s.interceptor ?? 0) + (s.bomber ?? 0) + (s.frigate ?? 0) + (s.cruiser ?? 0) + (s.assault_pod ?? 0);
+    if (warships > 0) {
+      res.interceptor = s.interceptor ?? 0;
+      res.bomber = s.bomber ?? 0;
+      res.frigate = s.frigate ?? 0;
+      res.cruiser = s.cruiser ?? 0;
+      res.assault_pod = s.assault_pod ?? 0;
+      return res;
     }
-    return { scout: s.scout, colony_ship: s.colony_ship, interceptor: 0, frigate: 0 };
+    res.scout = s.scout ?? 0;
+    res.colony_ship = s.colony_ship ?? 0;
+    res.freighter = s.freighter ?? 0;
+    return res;
   }
 
   private buildDefaultMissileSelection(asteroidId: string): Record<WarheadType, number> {
     const ast = this.state?.asteroids.find((a) => a.id === asteroidId);
-    const m = ast?.missiles ?? { standard: 0, emp: 0, cluster: 0, nuclear: 0 };
-    const result: Record<WarheadType, number> = { standard: 0, emp: 0, cluster: 0, nuclear: 0 };
-    const order: WarheadType[] = ['nuclear', 'cluster', 'emp', 'standard'];
+    const m = ast?.missiles ?? emptyMissileBag();
+    const result = emptyMissileBag();
+    const order: WarheadType[] = ['nuclear', 'seismic', 'cluster', 'bio_plague', 'subverter', 'emp', 'standard'];
     for (const wh of order) {
-      if (m[wh] > 0) {
+      if ((m[wh] ?? 0) > 0) {
         result[wh] = 1;
         break;
       }
     }
     return result;
+  }
+
+  private buildDefaultCargoSelection(asteroidId: string): OreBag {
+    const ast = this.state?.asteroids.find((a) => a.id === asteroidId);
+    const bag = emptyOreBag();
+    if (!ast) return bag;
+    let remaining = (ast.stationedShips.freighter ?? 0) * (SHIPS.freighter.cargoCapacity ?? 80);
+    for (const ore of ORE_LIST) {
+      if (remaining <= 0) break;
+      const avail = Math.floor(ast.oreStock[ore] ?? 0);
+      const take = Math.min(avail, remaining);
+      if (take > 0) {
+        bag[ore] = take;
+        remaining -= take;
+      }
+    }
+    return bag;
   }
 
   private locateActiveDemoTarget(): void {
@@ -1585,7 +1838,9 @@ export class GameApp {
       this.showSavesModal ||
       this.pendingDiploModal ||
       this.fleetComposer ||
-      this.missileComposer
+      this.missileComposer ||
+      this.cargoComposer ||
+      this.alienTradeFactionId
     ) {
       return;
     }
@@ -1632,6 +1887,8 @@ export class GameApp {
     this.selectedFleetId = null;
     this.fleetComposer = null;
     this.missileComposer = null;
+    this.cargoComposer = null;
+    this.alienTradeFactionId = null;
     this.state = loaded;
     const home = getFactionColonies(loaded, 'player')[0] ?? loaded.asteroids[0];
     this.selectedAsteroidId = home?.id ?? null;
@@ -1997,6 +2254,7 @@ export class GameApp {
           <button class="btn speed-btn ${s.speed === 2 ? 'btn-active' : ''}" data-action="set-speed" data-speed="2">2×</button>
           <button class="btn speed-btn ${s.speed === 4 ? 'btn-active' : ''}" data-action="set-speed" data-speed="4">4×</button>
           <button class="btn speed-btn ${s.speed === 8 ? 'btn-active' : ''}" data-action="set-speed" data-speed="8">8×</button>
+          <button class="btn speed-btn ${s.speed === 16 ? 'btn-active' : ''}" data-action="set-speed" data-speed="16">16×</button>
         </div>
 
         <button class="btn speed-btn" data-action="toggle-mute" aria-label="Toggle Audio">${muted ? '🔇' : '🔊'}</button>
@@ -2025,6 +2283,14 @@ export class GameApp {
     const colonies = getFactionColonies(this.state, 'player');
     const convoyDocked = this.state.market.convoyDockedTimer > 0;
     const activeCol = this.getActiveColony();
+    const hazard = this.state.activeHazard;
+    const hazardSig = hazard ? `${hazard.kind}:${Math.ceil(hazard.remainingSeconds)}` : 'none';
+    const hazardPill = hazard
+      ? `<div class="stat-pill steel-panel" style="border-color:var(--amber);" title="${escapeHtml(hazard.label)}">
+          <span class="stat-label text-amber">⚠ ${escapeHtml(hazard.label.toUpperCase())}</span>
+          <span class="stat-val amber">${Math.ceil(hazard.remainingSeconds)}s</span>
+        </div>`
+      : '';
     const playerBattles = (this.state.battles ?? []).filter(
       (b) => b.attackerFaction === 'player' || b.defenderFaction === 'player'
     );
@@ -2043,9 +2309,17 @@ export class GameApp {
         : 0;
       const canReinforceHere =
         Boolean(battleHere && battleHere.defenderFaction === 'player') &&
-        colonies.some((c) => c.id !== activeCol.id && c.stationedShips.interceptor + c.stationedShips.frigate > 0);
+        colonies.some(
+          (c) =>
+            c.id !== activeCol.id &&
+            c.stationedShips.interceptor +
+              c.stationedShips.bomber +
+              c.stationedShips.frigate +
+              c.stationedShips.cruiser >
+              0
+        );
       const incomingHere = (this.state.surfaceMissiles ?? []).filter((m) => m.asteroidId === activeCol.id);
-      const sig = `col:${activeCol.id}:${colonies.length}:${activeCol.powerProduced}/${activeCol.powerConsumed}:${battleHere?.id ?? 'none'}:${atkCnt}:${defCnt}:${canReinforceHere}:${incomingHere.length}`;
+      const sig = `col:${activeCol.id}:${colonies.length}:${activeCol.powerProduced}/${activeCol.powerConsumed}:${battleHere?.id ?? 'none'}:${atkCnt}:${defCnt}:${canReinforceHere}:${incomingHere.length}:${hazardSig}`;
       if (sig === this.lastStageControlsSig) return;
       this.lastStageControlsSig = sig;
 
@@ -2075,6 +2349,7 @@ export class GameApp {
           <span class="stat-val amber">${escapeHtml(activeCol.name)}</span>
           <span class="stat-label ${activeCol.powerProduced < activeCol.powerConsumed ? 'text-red' : 'text-cyan'}">${activeCol.powerProduced}/${activeCol.powerConsumed}MW</span>
         </div>
+        ${hazardPill}
         ${battleBar}
         ${missileBar}
       `;
@@ -2094,7 +2369,7 @@ export class GameApp {
       const convoySec = convoyDocked
         ? Math.ceil(this.state.market.convoyDockedTimer)
         : Math.ceil(this.state.market.convoyTimer);
-      const sig = `sec:${sectorBadge}:${colonies.length}:${firstBattle?.id ?? 'none'}:${firstMissileAst?.id ?? 'none'}:${playerSurfaceMissiles.length}:${convoyDocked}:${convoySec}:${Boolean(this.state.isDemoMode)}`;
+      const sig = `sec:${sectorBadge}:${colonies.length}:${firstBattle?.id ?? 'none'}:${firstMissileAst?.id ?? 'none'}:${playerSurfaceMissiles.length}:${convoyDocked}:${convoySec}:${Boolean(this.state.isDemoMode)}:${hazardSig}`;
       if (sig === this.lastStageControlsSig) return;
       this.lastStageControlsSig = sig;
 
@@ -2103,6 +2378,7 @@ export class GameApp {
           <span class="stat-val">${escapeHtml(sectorBadge)}</span>
           <span class="stat-label">${colonies.length} COL</span>
         </div>
+        ${hazardPill}
         ${
           firstBattle && firstBattleAst
             ? `<button class="btn btn-sm btn-danger" data-action="watch-battle" data-id="${firstBattleAst.id}">⚔ WATCH BATTLE: ${escapeHtml(firstBattleAst.name)}</button>`
@@ -2136,8 +2412,8 @@ export class GameApp {
     if (this.targetMode.kind === 'missile' && this.targetMode.fromAsteroidId && !this.targetMode.warheads) {
       const from = this.state.asteroids.find((a) => a.id === this.targetMode!.fromAsteroidId);
       if (from) {
-        warheadPicker = (['standard', 'emp', 'cluster', 'nuclear'] as WarheadType[])
-          .filter((w) => from.missiles[w] > 0)
+        warheadPicker = WARHEAD_LIST
+          .filter((w) => (from.missiles[w] ?? 0) > 0)
           .map(
             (w) =>
               `<button class="btn btn-sm ${this.targetMode?.warhead === w ? 'btn-active' : ''}" data-action="set-target-warhead" data-warhead="${w}">${WARHEADS[w].short}(${from.missiles[w]})</button>`
@@ -2182,7 +2458,14 @@ export class GameApp {
     const queueSig = activeAst
       ? `${activeAst.shipQueue.length}:${Math.round((activeAst.shipQueue[0]?.progress ?? 0) * 20)}:${activeAst.missileQueue.length}:${Math.round((activeAst.missileQueue[0]?.progress ?? 0) * 20)}`
       : '0';
-    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
+    const govSig = activeAst
+      ? `${activeAst.taxRate}:${Math.round(activeAst.crimeLevel)}:${Math.ceil(activeAst.plagueTimer)}:${activeAst.logisticsRole}:${Math.floor(totalOreInBag(activeAst.oreStock))}/${activeAst.oreCapacity}:${totalShipsInBag(activeAst.stationedShips)}:${totalMissilesInBag(activeAst.missiles)}`
+      : '0';
+    const agentsSig = (this.state.agents ?? [])
+      .filter((a) => a.asteroidId === activeAst?.id)
+      .map((a) => `${a.id}:${a.status}`)
+      .join(',');
+    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${govSig}:${agentsSig}:${this.state.factions.player.blueprints.length}:${getFactionColonies(this.state, 'player').length}`;
     if (!force && sig === this.lastSidePanelSig) return;
     this.lastSidePanelSig = sig;
 
@@ -2255,7 +2538,10 @@ export class GameApp {
     const queueSig = activeAst
       ? `${activeAst.shipQueue.length}:${Math.round((activeAst.shipQueue[0]?.progress ?? 0) * 20)}:${activeAst.missileQueue.length}:${Math.round((activeAst.missileQueue[0]?.progress ?? 0) * 20)}`
       : '0';
-    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
+    const govSig = activeAst
+      ? `${activeAst.taxRate}:${Math.round(activeAst.crimeLevel)}:${Math.ceil(activeAst.plagueTimer)}:${activeAst.logisticsRole}:${Math.floor(totalOreInBag(activeAst.oreStock))}/${activeAst.oreCapacity}:${totalShipsInBag(activeAst.stationedShips)}:${totalMissilesInBag(activeAst.missiles)}`
+      : '0';
+    const sig = `${this.activeTab}:${fleetSig}:${activeAst?.id ?? 'none'}:${activeAst?.owner ?? 'null'}:${activeAst?.scannedByPlayer}:${activeAst?.powerProduced}/${activeAst?.powerConsumed}:${Math.floor(activeAst?.population ?? 0)}:${Math.round(activeAst?.shieldCurrent ?? 0)}:${activeAst?.buildings.length ?? 0}:${Math.floor(activeAst?.oreDeposits.ferrite ?? 0)}:${this.buildMode ?? 'none'}:${selBld?.id ?? 'none'}:${selBld?.hp ?? 0}:${Math.round((selBld?.buildProgress ?? 0) * 10)}:${battleSig}:${surfaceMissileCnt}:${queueSig}:${govSig}:${this.mobileDrawerExpanded}:${this.showMobileMinerals}:${this.showMobileColonyOres}:${this.state.factions.player.blueprints.length}`;
 
     if (!force && sig === this.lastMobileDrawerSig) return;
     this.lastMobileDrawerSig = sig;
@@ -2289,6 +2575,7 @@ export class GameApp {
         : `<span class="mono" style="font-size:12px;">${escapeHtml(activeAst.name)} • POP ${Math.floor(activeAst.population)}/${activeAst.maxPopulation} • SHD ${Math.round(activeAst.shieldCurrent)}/${activeAst.shieldMax}</span>`;
 
       const showBody = (selBld && this.mobileDrawerExpanded) || this.showMobileColonyOres;
+      const localOre = Math.floor(totalOreInBag(activeAst.oreStock));
 
       el.innerHTML = `
         ${buildStrip}
@@ -2296,7 +2583,7 @@ export class GameApp {
           ${headInfo}
           <div class="row" style="gap:4px;flex-wrap:nowrap;">
             ${this.buildMode ? `<button class="btn btn-sm btn-danger" data-action="cancel-build">CANCEL</button>` : ''}
-            <button class="btn btn-sm ${this.showMobileColonyOres ? 'btn-active' : ''}" data-action="toggle-mobile-colony-ores">ORES</button>
+            <button class="btn btn-sm ${this.showMobileColonyOres ? 'btn-active' : ''}" data-action="toggle-mobile-colony-ores">ORES / GOV</button>
             ${selBld ? `<button class="btn btn-sm" data-action="toggle-mobile-drawer">${this.mobileDrawerExpanded ? 'HIDE' : 'INFO'}</button>` : ''}
           </div>
         </div>
@@ -2307,9 +2594,35 @@ export class GameApp {
                   this.showMobileColonyOres
                     ? `<div class="panel-section inset-box">
                         <div class="section-header">
-                          <span class="section-title">${escapeHtml(activeAst.name)} Minerals &amp; Veins</span>
+                          <span class="section-title">${escapeHtml(activeAst.name)} Vault (${localOre}/${activeAst.oreCapacity}u) &amp; Gov</span>
                           <button class="btn btn-sm" data-action="toggle-mobile-colony-ores">✕</button>
                         </div>
+                        ${
+                          isPlayer
+                            ? `<div class="row-between mono" style="font-size:11px;gap:4px;">
+                                <span class="text-dim">TAX ${activeAst.taxRate}% • CRIME ${Math.round(activeAst.crimeLevel)}%</span>
+                                <div class="row" style="gap:3px;">
+                                  ${([0, 5, 10, 15, 20] as number[])
+                                    .map(
+                                      (r) =>
+                                        `<button class="btn btn-sm ${(activeAst.taxRate ?? 10) === r ? 'btn-active' : ''}" data-action="set-tax-rate" data-id="${activeAst.id}" data-rate="${r}">${r}%</button>`
+                                    )
+                                    .join('')}
+                                </div>
+                              </div>
+                              <div class="row-between mono" style="font-size:11px;gap:4px;">
+                                <span class="text-dim">SHUTTLE ROLE</span>
+                                <div class="row" style="gap:3px;">
+                                  ${(['exporter', 'balanced', 'depot'] as LogisticsRole[])
+                                    .map(
+                                      (role) =>
+                                        `<button class="btn btn-sm ${activeAst.logisticsRole === role ? 'btn-active' : ''}" data-action="set-logistics-role" data-id="${activeAst.id}" data-role="${role}">${role.slice(0, 3).toUpperCase()}</button>`
+                                    )
+                                    .join('')}
+                                </div>
+                              </div>`
+                            : ''
+                        }
                         <div class="col">${renderAsteroidMineralsPanel(activeAst)}</div>
                       </div>`
                     : ''
@@ -2404,9 +2717,15 @@ export class GameApp {
         ? getFactionColonies(this.state, 'player')
             .map(
               (c) =>
-                `${c.id}:${c.stationedShips.scout}/${c.stationedShips.colony_ship}/${c.stationedShips.interceptor}/${c.stationedShips.frigate}:${c.shipQueue.length}/${Math.round((c.shipQueue[0]?.progress ?? 0) * 20)}:${c.missileQueue.length}/${Math.round((c.missileQueue[0]?.progress ?? 0) * 20)}`
+                `${c.id}:${totalShipsInBag(c.stationedShips)}/${totalMissilesInBag(c.missiles)}:${c.shipQueue.length}/${Math.round((c.shipQueue[0]?.progress ?? 0) * 20)}:${c.missileQueue.length}/${Math.round((c.missileQueue[0]?.progress ?? 0) * 20)}`
             )
             .join('|')
+        : '';
+    const agentsSig =
+      this.activeTab === 'tetracorp' || this.activeTab === 'diplomacy'
+        ? (this.state.agents ?? [])
+            .map((a) => `${a.id}:${a.status}:${a.asteroidId ?? ''}:${Math.ceil(a.transitTimer)}:${Math.ceil(a.cooldown)}`)
+            .join(',')
         : '';
     const battlesSig = (this.state.battles ?? [])
       .map((b) => `${b.id}:${b.ships.filter((s) => s.hp > 0).length}`)
@@ -2416,7 +2735,7 @@ export class GameApp {
       .join(',');
 
     // Avoid tearing down scrollable overlays unnecessarily unless values changed
-    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${pendingSig}:${this.state.fleets.length}:${this.state.missiles.length}:${surfaceMissileSig}:${battlesSig}:${fleetsQueueSig}:${this.state.alerts[0]?.id ?? ''}`;
+    const sig = `${this.activeTab}:${this.state.stardateDay}:${Math.round(this.state.factions.player.credits)}:${Math.ceil(this.state.market.convoyTimer)}:${Math.ceil(this.state.market.convoyDockedTimer)}:${this.state.diplomaticInbox.length}:${pendingSig}:${agentsSig}:${this.state.fleets.length}:${this.state.missiles.length}:${surfaceMissileSig}:${battlesSig}:${fleetsQueueSig}:${this.state.activeHazard?.kind ?? ''}:${this.state.alerts[0]?.id ?? ''}`;
     if (!force && sig === this.lastOverlaySignature) return;
     this.lastOverlaySignature = sig;
 
@@ -2484,6 +2803,12 @@ export class GameApp {
     }
     if (this.state && this.missileComposer) {
       html += renderMissileSalvoModal(this.state, this.missileComposer);
+    }
+    if (this.state && this.cargoComposer) {
+      html += renderCargoComposerModal(this.state, this.cargoComposer);
+    }
+    if (this.state && this.alienTradeFactionId) {
+      html += renderAlienTradeModal(this.state, this.alienTradeFactionId);
     }
     if (this.showSavesModal) {
       html += renderSaveLoadOverlay(this.state);

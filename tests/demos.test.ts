@@ -1,16 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import { emptyMissileBag } from '../src/data/catalog';
 import {
+  assignAgent,
   buyBlueprint,
+  dispatchCargoShuttle,
   dispatchFleet,
   executeEspionage,
   hireAdvisor,
+  hireAgent,
   launchMissile,
+  launchMissileWave,
   placeBuilding,
   queueShip,
   respondDiplomaticMessage,
   sellOre,
   sendDiplomaticProposal,
   setAsteroidThrusterTarget,
+  setColonyLogisticsRole,
+  tradeWithAlien,
 } from '../src/engine/commands';
 import {
   DEMO_CATALOG,
@@ -65,11 +72,11 @@ function defaultUi(tab: DemoUiContext['activeTab'] = 'sector', astId: string | n
   return { activeTab: tab, selectedAsteroidId: astId, colonyAsteroidId: astId };
 }
 
-describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
-  it('registers all 11 distinct demos across 5 groups and starts each paused with Briefing open', () => {
-    expect(DEMO_CATALOG.length).toBe(11);
+describe('Free Allegiance — 14 Standalone Interactive Training Demos', () => {
+  it('registers all 14 distinct demos across 5 groups and starts each paused with Briefing open', () => {
+    expect(DEMO_CATALOG.length).toBe(14);
     const ids = new Set(DEMO_CATALOG.map((d) => d.id));
-    expect(ids.size).toBe(11);
+    expect(ids.size).toBe(14);
 
     for (const def of DEMO_CATALOG) {
       const { state, session } = createDemoScenario(def.id);
@@ -90,45 +97,39 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     state.speed = 1;
     const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
 
-    // 1. Enter Colony view -> pause prompt active
     let ev = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(ev.tasks.find((t) => t.id === 'surface')?.done).toBe(true);
     expect(ev.tasks.find((t) => t.id === 'pause')?.done).toBe(false);
 
-    // 2. Pause the game (0) before placing the Mine
     state.speed = 0;
     ev = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(ev.tasks.find((t) => t.id === 'pause')?.done).toBe(true);
 
-    // 3. Place Mine on glowing vein while paused
     const veinTile = findOpenTile(home, true);
     expect(placeBuilding(state, home.id, 'ore_mine', veinTile.x, veinTile.y).ok).toBe(true);
     ev = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(ev.tasks.find((t) => t.id === 'vein_mine')?.done).toBe(false);
     expect(ev.tasks.find((t) => t.id === 'fast_forward')?.done).toBe(false);
 
-    // 4. Fast-forward (8x) while Mine builds (28s / 8x = 3.5s real time)
-    state.speed = 8;
+    // Fast-forward (16x) while Mine builds (56s / 16x = 3.5s real time)
+    state.speed = 16;
     ev = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(ev.tasks.find((t) => t.id === 'fast_forward')?.done).toBe(true);
     advanceSeconds(state, 5);
 
-    // Mine is finished, but must NOT complete until resuming 1x and finishing Refinery
     ev = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(ev.tasks.find((t) => t.id === 'vein_mine')?.done).toBe(true);
     expect(ev.tasks.find((t) => t.id === 'resume_normal')?.done).toBe(false);
 
-    // 5. Resume normal speed (1x) after Mine is built
     state.speed = 1;
     ev = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(ev.tasks.find((t) => t.id === 'resume_normal')?.done).toBe(true);
 
-    // 6. Place Ore Refinery (36s at 1x -> 4.5s at 8x) and verify completion waits until finished
     const refTile = findOpenTile(home, false);
     expect(placeBuilding(state, home.id, 'ore_refinery', refTile.x, refTile.y).ok).toBe(true);
     expect(evaluateDemoSession(state, session, defaultUi('colony', home.id)).status).toBe('playing');
 
-    state.speed = 8;
+    state.speed = 16;
     advanceSeconds(state, 6);
     const res = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(res.status).toBe('completed');
@@ -138,16 +139,14 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   it('Demo 2 (colony_crisis): rescues brownout, food shortage, and damaged Habitat Dome using Repair Facility auto-repair', () => {
     const { state, session } = createDemoScenario('colony_crisis');
     session.briefingOpen = false;
-    state.speed = 4;
+    state.speed = 8;
     const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
 
-    // Verify starts in actual crisis (power deficit, food deficit, damaged habitat)
     expect(home.powerProduced).toBeLessThan(home.powerConsumed);
     expect(home.foodProduced).toBeLessThan(home.population);
     const damagedHab = home.buildings.find((b) => b.hp < b.maxHp)!;
     expect(damagedHab).toBeTruthy();
 
-    // Fix power, food, and place automated Repair Facility (REP)
     const t1 = findOpenTile(home);
     expect(placeBuilding(state, home.id, 'solar_array', t1.x, t1.y).ok).toBe(true);
     const t2 = findOpenTile(home);
@@ -155,16 +154,14 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     const t3 = findOpenTile(home);
     expect(placeBuilding(state, home.id, 'repair_bay', t3.x, t3.y).ok).toBe(true);
 
-    // Still constructing -> must remain playing
     expect(evaluateDemoSession(state, session, defaultUi('colony', home.id)).status).toBe('playing');
 
-    // After Repair Facility finishes (~6.5s at 4x), Habitat is still being repaired -> must remain playing
+    // After Repair Facility finishes (~6.5s at 8x), Habitat is still being repaired -> must remain playing
     advanceSeconds(state, 7);
     expect(damagedHab.hp).toBeLessThan(damagedHab.maxHp);
     expect(evaluateDemoSession(state, session, defaultUi('colony', home.id)).status).toBe('playing');
 
-    // Wait for Repair Facility to finish auto-repairing Habitat Dome to 100% HP
-    advanceSeconds(state, 16);
+    advanceSeconds(state, 18);
     expect(damagedHab.hp).toBe(damagedHab.maxHp);
     const res = evaluateDemoSession(state, session, defaultUi('colony', home.id));
     expect(res.status).toBe('completed');
@@ -179,21 +176,21 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     expect(target.scannedByPlayer).toBe(false);
 
     expect(dispatchFleet(state, home.id, target.id, 'scout', { scout: 1 }).ok).toBe(true);
-    advanceSeconds(state, 4);
+    advanceSeconds(state, 5);
     expect(target.scannedByPlayer).toBe(true);
 
     expect(dispatchFleet(state, home.id, target.id, 'colonize', { colony_ship: 1, interceptor: 1 }).ok).toBe(true);
-    advanceSeconds(state, 6);
+    advanceSeconds(state, 8);
     expect(target.owner).toBe('player');
 
     const res = evaluateDemoSession(state, session, defaultUi('sector', target.id));
     expect(res.status).toBe('completed');
   });
 
-  it('Demo 4 (tetracorp_economy): licenses Blueprint, hires Advisor, sells ore, and finishes building Trade Relay', () => {
+  it('Demo 4 (tetracorp_economy): licenses Blueprint, recruits Physical Agent, sells ore, and finishes building Trade Relay', () => {
     const { state, session } = createDemoScenario('tetracorp_economy');
     session.briefingOpen = false;
-    state.speed = 8;
+    state.speed = 16;
     const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
 
     expect(buyBlueprint(state, 'fusion_reactor').ok).toBe(true);
@@ -202,7 +199,6 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     const t = findOpenTile(home);
     expect(placeBuilding(state, home.id, 'trade_beacon', t.x, t.y).ok).toBe(true);
 
-    // Must NOT complete until Trade Relay finishes building (32s / 8x = 4s)
     expect(evaluateDemoSession(state, session, defaultUi('colony', home.id)).status).toBe('playing');
 
     advanceSeconds(state, 6);
@@ -213,7 +209,7 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   it('Demo 5 (fleet_management): builds a warship to completion AND transfers reinforcements to Beta-Frontier', () => {
     const { state, session } = createDemoScenario('fleet_management');
     session.briefingOpen = false;
-    state.speed = 4;
+    state.speed = 8;
     const alpha = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
     const beta = state.asteroids.find((a) => a.id === session.secondaryAsteroidId)!;
 
@@ -225,13 +221,12 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
       }).ok
     ).toBe(true);
 
-    // Reinforcements dock (~18.8s / 4x = 4.7s), but Interceptor takes 40s (10s at 4x) -> must NOT finish early!
-    advanceSeconds(state, 6);
+    // Reinforcements dock (~32s / 8x = 4s), but Interceptor takes 76s (~9.5s at 8x) -> must NOT finish early!
+    advanceSeconds(state, 5);
     expect(beta.stationedShips.interceptor + beta.stationedShips.frigate).toBeGreaterThan(0);
     expect(state.stats.shipsBuilt).toBe(0);
     expect(evaluateDemoSession(state, session, defaultUi('sector', beta.id)).status).toBe('playing');
 
-    // Wait until queued warship finishes building in Shipyard
     advanceSeconds(state, 8);
     expect(state.stats.shipsBuilt).toBe(1);
     const res = evaluateDemoSession(state, session, defaultUi('sector', beta.id));
@@ -241,18 +236,19 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   it('Demo 6 (fleet_assault): launches strike wing, fights live orbital battle, and captures Brak-Outpost intact', () => {
     const { state, session } = createDemoScenario('fleet_assault');
     session.briefingOpen = false;
-    state.speed = 4;
+    state.speed = 8;
     const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
     const brak = state.asteroids.find((a) => a.id === session.targetAsteroidId)!;
 
     expect(
       dispatchFleet(state, home.id, brak.id, 'attack', {
         interceptor: home.stationedShips.interceptor,
+        bomber: home.stationedShips.bomber,
         frigate: home.stationedShips.frigate,
+        assault_pod: home.stationedShips.assault_pod,
       }).ok
     ).toBe(true);
 
-    // Confirm a real-time ActiveBattle erupts upon arrival before capture!
     let sawLiveBattle = false;
     for (let i = 0; i < 200; i++) {
       tickGame(state, 0.1);
@@ -269,18 +265,16 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   it('Demo 7 (missile_warfare): opens with EMP to strip shields/lasers then lands Nuclear follow-up strike', () => {
     const { state, session } = createDemoScenario('missile_warfare');
     session.briefingOpen = false;
-    state.speed = 4;
+    state.speed = 8;
     const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
     const mauna = state.asteroids.find((a) => a.id === session.targetAsteroidId)!;
 
-    // Fire EMP warheads first (target has 2 lasers, so firing 2 EMP guarantees breakthrough or 1 EMP if shielded)
     expect(launchMissile(state, home.id, mauna.id, 'emp', 'player').ok).toBe(true);
     expect(launchMissile(state, home.id, mauna.id, 'emp', 'player').ok).toBe(true);
     advanceSeconds(state, 6);
     evaluateDemoSession(state, session, defaultUi('sector', mauna.id));
     expect(session.flags.empHit).toBe(true);
 
-    // Follow up with Nuclear warhead while EMP blackout is active
     expect(launchMissile(state, home.id, mauna.id, 'nuclear', 'player').ok).toBe(true);
     advanceSeconds(state, 8);
 
@@ -293,7 +287,7 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     session.briefingOpen = false;
     state.speed = 1;
     const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
-    home.missiles = { standard: 0, emp: 0, cluster: 0, nuclear: 0 };
+    home.missiles = emptyMissileBag();
     state.factions.player.credits = 50;
 
     const res = evaluateDemoSession(state, session, defaultUi('sector', home.id));
@@ -302,25 +296,23 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   });
 
   it('Demo 8 (missile_defense): deploys Laser + Shield to survive inbound 3-missile salvo, and fails if left undefended', () => {
-    // Success path
     const passRun = createDemoScenario('missile_defense');
     passRun.session.briefingOpen = false;
-    passRun.state.speed = 4;
+    passRun.state.speed = 8;
     const home = passRun.state.asteroids.find((a) => a.id === passRun.session.primaryAsteroidId)!;
     const t1 = findOpenTile(home);
     expect(placeBuilding(passRun.state, home.id, 'defense_laser', t1.x, t1.y).ok).toBe(true);
     const t2 = findOpenTile(home);
     expect(placeBuilding(passRun.state, home.id, 'shield_gen', t2.x, t2.y).ok).toBe(true);
 
-    advanceSeconds(passRun.state, 26);
+    advanceSeconds(passRun.state, 28);
     const passRes = evaluateDemoSession(passRun.state, passRun.session, defaultUi('colony', home.id));
     expect(passRes.status).toBe('completed');
 
-    // Failure path: do nothing and let salvo strike undefended
     const failRun = createDemoScenario('missile_defense');
     failRun.session.briefingOpen = false;
-    failRun.state.speed = 4;
-    advanceSeconds(failRun.state, 26);
+    failRun.state.speed = 8;
+    advanceSeconds(failRun.state, 28);
     const failRes = evaluateDemoSession(
       failRun.state,
       failRun.session,
@@ -331,10 +323,9 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   });
 
   it('Demo 9 (fleet_defense): reinforces Frontier-Rock to repel Mauna raid in live battle, and fails if left unreinforced', () => {
-    // Success path: immediately reinforce Frontier-Rock from Main-Yard
     const passRun = createDemoScenario('fleet_defense');
     passRun.session.briefingOpen = false;
-    passRun.state.speed = 4;
+    passRun.state.speed = 8;
     const mainYard = passRun.state.asteroids.find((a) => a.id === passRun.session.primaryAsteroidId)!;
     const frontier = passRun.state.asteroids.find((a) => a.id === passRun.session.secondaryAsteroidId)!;
 
@@ -345,28 +336,25 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
       }).ok
     ).toBe(true);
 
-    // Wait until Mauna raiders arrive and trigger live battle (which auto-pauses on danger!)
     advanceSeconds(passRun.state, 15);
     expect(passRun.state.battles.length).toBe(1);
     expect(passRun.state.speed).toBe(0);
 
-    // Player unpauses to watch/resolve the orbital battle
-    passRun.state.speed = 4;
-    advanceSeconds(passRun.state, 20);
+    passRun.state.speed = 8;
+    advanceSeconds(passRun.state, 15);
     expect(frontier.owner).toBe('player');
     expect(passRun.state.battles.length).toBe(0);
     const passRes = evaluateDemoSession(passRun.state, passRun.session, defaultUi('sector', frontier.id));
     expect(passRes.status).toBe('completed');
 
-    // Failure path: ignore Frontier-Rock and let Mauna capture it in live battle
     const failRun = createDemoScenario('fleet_defense');
     failRun.session.briefingOpen = false;
-    failRun.state.speed = 4;
+    failRun.state.speed = 8;
     const undefendedFrontier = failRun.state.asteroids.find((a) => a.id === failRun.session.secondaryAsteroidId)!;
     advanceSeconds(failRun.state, 15);
     expect(failRun.state.battles.length).toBe(1);
-    failRun.state.speed = 4;
-    advanceSeconds(failRun.state, 25);
+    failRun.state.speed = 8;
+    advanceSeconds(failRun.state, 20);
     expect(undefendedFrontier.owner).toBe('mauna');
     const failRes = evaluateDemoSession(failRun.state, failRun.session, defaultUi('sector', undefendedFrontier.id));
     expect(failRes.status).toBe('failed');
@@ -379,14 +367,9 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     state.speed = 1;
     const vex = state.asteroids.find((a) => a.id === session.targetAsteroidId)!;
 
-    // 1. Acknowledge incoming greeting
     const greeting = state.diplomaticInbox[0];
     expect(respondDiplomaticMessage(state, greeting.id, true).ok).toBe(true);
-
-    // 2. Propose Trade Pact to Rigellians
     expect(sendDiplomaticProposal(state, 'rigellian', 'trade').ok).toBe(true);
-
-    // 3. Run Recon & Sabotage (deterministic in demo mode!)
     expect(executeEspionage(state, vex.id, 'recon').ok).toBe(true);
     expect(executeEspionage(state, vex.id, 'sabotage_power').ok).toBe(true);
 
@@ -397,33 +380,86 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
   it('Demo 11 (asteroid_engines): builds Mass-Driver Engine, sets thruster vector, and rams Brak-Target', () => {
     const { state, session } = createDemoScenario('asteroid_engines');
     session.briefingOpen = false;
-    state.speed = 8;
+    state.speed = 16;
     const rammer = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
     const brak = state.asteroids.find((a) => a.id === session.targetAsteroidId)!;
 
     const tile = findOpenTile(rammer);
     expect(placeBuilding(state, rammer.id, 'asteroid_engine', tile.x, tile.y).ok).toBe(true);
-    // Let engine finish construction (50s / 8x = 6.25s real time)
     advanceSeconds(state, 8);
 
-    // Aim straight past Brak-Target to collide
     expect(setAsteroidThrusterTarget(state, rammer.id, brak.x + 120, brak.y).ok).toBe(true);
-    advanceSeconds(state, 8);
+    advanceSeconds(state, 10);
 
     expect(state.stats.asteroidImpacts).toBeGreaterThanOrEqual(1);
     const res = evaluateDemoSession(state, session, defaultUi('sector', rammer.id));
     expect(res.status).toBe('completed');
   });
 
+  it('Demo 12 (ore_logistics): builds Ore Storage Silo, sets EXPORTER/DEPOT roles, and delivers ore via Cargo Freighter', () => {
+    const { state, session } = createDemoScenario('ore_logistics');
+    session.briefingOpen = false;
+    state.speed = 16;
+    const depot = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
+    const miner = state.asteroids.find((a) => a.id === session.secondaryAsteroidId)!;
+
+    const tile = findOpenTile(depot);
+    expect(placeBuilding(state, depot.id, 'ore_silo', tile.x, tile.y).ok).toBe(true);
+    expect(setColonyLogisticsRole(state, depot.id, 'depot').ok).toBe(true);
+    expect(setColonyLogisticsRole(state, miner.id, 'exporter').ok).toBe(true);
+    expect(dispatchCargoShuttle(state, miner.id, depot.id, { ferrite: 30 }).ok).toBe(true);
+
+    advanceSeconds(state, 8);
+    const res = evaluateDemoSession(state, session, defaultUi('sector', depot.id));
+    expect(res.status).toBe('completed');
+  });
+
+  it('Demo 13 (sensors_stealth): builds Deep-Space Sensor Array to unmask cloaked contact and fires Heavy Long-Range missile', () => {
+    const { state, session } = createDemoScenario('sensors_stealth');
+    session.briefingOpen = false;
+    state.speed = 16;
+    const home = state.asteroids.find((a) => a.id === session.primaryAsteroidId)!;
+    const krell = state.asteroids.find((a) => a.id === session.targetAsteroidId)!;
+
+    // Cloaked contact starts hidden outside hub radar!
+    const preEval = evaluateDemoSession(state, session, defaultUi('colony', home.id));
+    expect(preEval.tasks.find((t) => t.id === 'detect')?.done).toBe(false);
+
+    const tile = findOpenTile(home);
+    expect(placeBuilding(state, home.id, 'sensor_array', tile.x, tile.y).ok).toBe(true);
+    advanceSeconds(state, 6);
+
+    const midEval = evaluateDemoSession(state, session, defaultUi('sector', home.id));
+    expect(midEval.tasks.find((t) => t.id === 'sensor')?.done).toBe(true);
+    expect(midEval.tasks.find((t) => t.id === 'detect')?.done).toBe(true);
+
+    expect(launchMissileWave(state, home.id, krell.id, { seismic: 1 }, 'player', 'long_range').ok).toBe(true);
+    const res = evaluateDemoSession(state, session, defaultUi('sector', krell.id));
+    expect(res.status).toBe('completed');
+  });
+
+  it('Demo 14 (agents_trade): recruits Physical Agent, transfers them to another colony, and barters ores with Zephyri', () => {
+    const { state, session } = createDemoScenario('agents_trade');
+    session.briefingOpen = false;
+    state.speed = 1;
+    const outpost = state.asteroids.find((a) => a.id === session.secondaryAsteroidId)!;
+    const agent = state.agents.find((a) => a.status === 'available')!;
+
+    expect(hireAgent(state, agent.id).ok).toBe(true);
+    expect(assignAgent(state, agent.id, outpost.id).ok).toBe(true);
+    expect(tradeWithAlien(state, 'zephyri', 'sell', 'ferrite', 10).ok).toBe(true);
+
+    const res = evaluateDemoSession(state, session, defaultUi('diplomacy', session.targetAsteroidId));
+    expect(res.status).toBe('completed');
+  });
+
   it('keeps campaign saves isolated from demo ticks and persists completed drill badges separately', () => {
     const storage = createMemoryStorage();
 
-    // Save a real campaign to AUTOSAVE_SLOT
     const campaign = createNewGame({ difficulty: 'commander', sectorSize: 'standard', seed: 4242 });
     campaign.stardateDay = 15;
     saveGameToSlot(campaign, AUTOSAVE_SLOT, 'Autosave', storage);
 
-    // Run a demo for 60 game days (> 40-day autosave interval) and verify tickGame never asks for autosave
     const { state: demoState } = createDemoScenario('colony_mining');
     demoState.speed = 4;
     let autosaveTriggered = false;
@@ -433,19 +469,18 @@ describe('Free Allegiance — 11 Standalone Interactive Training Demos', () => {
     }
     expect(autosaveTriggered).toBe(false);
 
-    // Campaign autosave remains completely untouched
     const reloaded = loadGameFromSlot(AUTOSAVE_SLOT, storage);
     expect(reloaded.ok).toBe(true);
     expect(reloaded.state?.sectorName).toBe(campaign.sectorName);
     expect(reloaded.state?.stardateDay).toBe(15);
 
-    // Demo completion tracking works independently
     expect(getCompletedDemos(storage)).toEqual([]);
     markDemoCompleted('colony_mining', storage);
     markDemoCompleted('fleet_defense', storage);
-    markDemoCompleted('colony_mining', storage); // idempotent
+    markDemoCompleted('colony_mining', storage);
     expect(getCompletedDemos(storage)).toEqual(['colony_mining', 'fleet_defense']);
     resetCompletedDemos(storage);
     expect(getCompletedDemos(storage)).toEqual([]);
   });
 });
+

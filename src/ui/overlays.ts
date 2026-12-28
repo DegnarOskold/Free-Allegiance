@@ -1,24 +1,34 @@
 import {
-  ADVISORS,
+  AGENT_ROLES,
   AI_FACTION_IDS,
   BLUEPRINTS,
   BUILDING_ORDER,
   BUILDINGS,
+  CHASSIS_LIST,
   ESPIONAGE_OPS,
   FACTION_TEMPLATES,
+  MISSILE_CHASSIS,
   ORE_LIST,
   ORES,
   ROCK_TYPES,
   SECONDS_PER_DAY,
+  SHIP_CLASS_LIST,
   SHIPS,
+  WARHEAD_LIST,
   WARHEADS,
+  totalMissilesInBag,
+  totalOreInBag,
+  totalShipsInBag,
 } from '../data/catalog';
 import {
   countFactionBuildings,
   evaluateDiplomaticProposal,
   getColonyRepairRatePerSec,
+  getColonySensorRadius,
   getFactionColonies,
+  getFactionTreaty,
   getOreSellMultiplier,
+  isPointInPlayerSensors,
 } from '../engine/commands';
 import {
   AUTOSAVE_SLOT,
@@ -38,7 +48,7 @@ import { getFactionPortraitSvg } from '../render/portraits';
 import { soundEngine } from '../audio/soundEngine';
 import type {
   ActiveDemoSession,
-  AdvisorId,
+  AgentRole,
   Asteroid,
   BlueprintId,
   BuildingInstance,
@@ -49,6 +59,9 @@ import type {
   FactionId,
   FleetInFlight,
   GameState,
+  LogisticsRole,
+  MissileChassis,
+  OreBag,
   SectorSize,
   ShipClass,
   WarheadType,
@@ -84,10 +97,10 @@ export function renderTitleScreen(options: {
       <div class="title-card steel-panel">
         <div class="title-logo">
           <h1>FREE ALLEGIANCE</h1>
-          <div class="title-sub">TETRACORP SECTOR COMMAND // EST. 2496</div>
+          <div class="title-sub">TETRACORP SECTOR COMMAND // FULL EDITION</div>
         </div>
         <p class="text-dim" style="text-align:center;margin:0;line-height:1.4;">
-          Colonize drifting asteroids, mine exotic ores, negotiate or scheme with alien powers, and command missiles, fleets, and mass-driver engines.
+          Manage per-asteroid ore logistics &amp; auto-shuttles, sensor networks &amp; stealth, physical agents, 6 alien powers, modular missiles, marine capture, and mass-driver engines.
         </p>
 
         ${
@@ -105,7 +118,7 @@ export function renderTitleScreen(options: {
         <div class="panel-section inset-box">
           <div class="section-header">
             <span class="section-title">New Sector Charter</span>
-            <span class="text-dim mono">4 AI FACTIONS</span>
+            <span class="text-dim mono">6 AI FACTIONS</span>
           </div>
 
           <div class="col">
@@ -122,9 +135,15 @@ export function renderTitleScreen(options: {
           <div class="col">
             <span class="text-dim mono">SECTOR SCALE</span>
             <div class="seg-row">
-              ${(['compact', 'standard', 'vast'] as SectorSize[])
+              ${(
+                [
+                  ['compact', 'COMPACT (20)'],
+                  ['standard', 'STANDARD (36)'],
+                  ['vast', 'VAST (54)'],
+                ] as [SectorSize, string][]
+              )
                 .map(
-                  (s) => `<button class="btn btn-sm ${options.sectorSize === s ? 'btn-active' : ''}" data-action="set-new-size" data-val="${s}">${s.toUpperCase()}</button>`
+                  ([s, lbl]) => `<button class="btn btn-sm ${options.sectorSize === s ? 'btn-active' : ''}" data-action="set-new-size" data-val="${s}">${lbl}</button>`
                 )
                 .join('')}
             </div>
@@ -160,16 +179,18 @@ export function renderAsteroidMineralsPanel(ast: Asteroid): string {
       veinCounts[t.veinOre] = (veinCounts[t.veinOre] ?? 0) + 1;
     }
   }
+  const showLocal = ast.owner === 'player';
 
   return ORE_LIST.map((ore) => {
-    const rich = ast.oreRichness[ore];
-    const rem = Math.floor(ast.oreDeposits[ore]);
+    const rich = ast.oreRichness[ore] ?? 0;
+    const rem = Math.floor(ast.oreDeposits[ore] ?? 0);
+    const local = Math.floor(ast.oreStock?.[ore] ?? 0);
     const pct = Math.min(100, Math.round((rich / 2) * 100));
     const veins = veinCounts[ore] ?? 0;
     return `<div class="ore-row">
       <span style="color:${ORES[ore].color};font-weight:700;">${ORES[ore].short}</span>
       <div class="ore-bar-bg"><div class="ore-bar-fill" style="width:${pct}%;background:${ORES[ore].color};"></div></div>
-      <span class="text-dim">${rem}${veins > 0 ? ` <strong style="color:${ORES[ore].color}">(${veins}v)</strong>` : ''}</span>
+      <span class="text-dim">${showLocal ? `<strong style="color:#e2e8f0">${local}</strong>/` : ''}${rem}${veins > 0 ? ` <strong style="color:${ORES[ore].color}">(${veins}v)</strong>` : ''}</span>
     </div>`;
   }).join('');
 }
@@ -183,7 +204,7 @@ export function renderAsteroidInspector(
   if (!ast) {
     return `<div class="panel-section inset-box">
       <div class="text-dim mono" style="text-align:center;padding:8px 0;">
-        Tap any asteroid to inspect telemetry, ore deposits, or issue orders.
+        Tap any asteroid or friendly in-transit fleet to inspect telemetry or issue orders.
       </div>
     </div>`;
   }
@@ -193,25 +214,26 @@ export function renderAsteroidInspector(
   const isPlayer = ast.owner === 'player';
   const hasIntel = isPlayer || ast.intelTimer > 0;
   const playerColonies = getFactionColonies(state, 'player');
-  const hasSiloAnywhere = playerColonies.some(
-    (c) => c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear > 0
-  );
-  const hasScoutAnywhere = playerColonies.some((c) => c.stationedShips.scout > 0);
-  const hasColShipAnywhere = playerColonies.some((c) => c.stationedShips.colony_ship > 0);
+  const hasSiloAnywhere = playerColonies.some((c) => totalMissilesInBag(c.missiles) > 0);
+  const hasScoutAnywhere = playerColonies.some((c) => (c.stationedShips.scout ?? 0) > 0);
+  const hasColShipAnywhere = playerColonies.some((c) => (c.stationedShips.colony_ship ?? 0) > 0);
   const hasAttackShipAnywhere = playerColonies.some(
-    (c) => c.stationedShips.interceptor + c.stationedShips.frigate > 0
+    (c) =>
+      (c.stationedShips.interceptor ?? 0) +
+        (c.stationedShips.bomber ?? 0) +
+        (c.stationedShips.frigate ?? 0) +
+        (c.stationedShips.cruiser ?? 0) +
+        (c.stationedShips.assault_pod ?? 0) >
+      0
   );
   const hasEngineHere =
     isPlayer &&
     ast.buildings.some((b) => b.type === 'asteroid_engine' && b.buildProgress >= 1 && b.enabled);
 
-  const shipsTotal =
-    ast.stationedShips.scout +
-    ast.stationedShips.colony_ship +
-    ast.stationedShips.interceptor +
-    ast.stationedShips.frigate;
-  const mslTotal =
-    ast.missiles.standard + ast.missiles.emp + ast.missiles.cluster + ast.missiles.nuclear;
+  const shipsTotal = totalShipsInBag(ast.stationedShips);
+  const mslTotal = totalMissilesInBag(ast.missiles);
+  const localOre = Math.floor(totalOreInBag(ast.oreStock));
+  const sensorRad = isPlayer ? getColonySensorRadius(state, ast) : 0;
 
   const oreRows = renderAsteroidMineralsPanel(ast);
 
@@ -230,7 +252,7 @@ export function renderAsteroidInspector(
       <div class="section-header">
         <div>
           <span class="section-title" style="color:${ownerFaction ? ownerFaction.color : '#cbd5e1'}">${escapeHtml(ast.name)}</span>
-          <div class="text-dim mono" style="font-size:11px;">${rock.name} • ${ast.gridSize}×${ast.gridSize}</div>
+          <div class="text-dim mono" style="font-size:11px;">${rock.name} • ${ast.gridSize}×${ast.gridSize}${isPlayer ? ` • RADAR ${sensorRad}u` : ''}</div>
         </div>
         <span class="tag ${combatHere ? 'tag-war' : ast.owner && ast.owner !== 'player' && state.factions[ast.owner].treatyWithPlayer === 'war' ? 'tag-war' : ''}">
           ${battleHere ? '⚔ ORBITAL BATTLE' : fallingHere.length > 0 ? `▼ MISSILE×${fallingHere.length}` : ownerFaction ? escapeHtml(ownerFaction.name) : 'UNCLAIMED'}
@@ -249,12 +271,14 @@ export function renderAsteroidInspector(
             : ''
       }
 
+      ${isPlayer && (ast.plagueTimer ?? 0) > 0 ? `<div class="tag tag-war">BIO-PLAGUE OUTBREAK (${Math.ceil(ast.plagueTimer)}s) — BUILD MED!</div>` : ''}
+
       ${
         isPlayer
           ? `<div class="kv-grid">
               <div class="kv-cell steel-panel"><span class="kv-k">POWER</span><span class="kv-v ${ast.powerProduced < ast.powerConsumed ? 'text-red' : 'text-cyan'}">${ast.powerProduced}/${ast.powerConsumed} MW</span></div>
-              <div class="kv-cell steel-panel"><span class="kv-k">POP / MORALE</span><span class="kv-v">${Math.floor(ast.population)}/${ast.maxPopulation} (${Math.round(ast.morale)}%)</span></div>
-              <div class="kv-cell steel-panel"><span class="kv-k">SHIELDS</span><span class="kv-v text-cyan">${Math.round(ast.shieldCurrent)}/${ast.shieldMax}</span></div>
+              <div class="kv-cell steel-panel"><span class="kv-k">ORE VAULT</span><span class="kv-v ${localOre >= ast.oreCapacity * 0.9 ? 'text-amber' : ''}">${localOre}/${ast.oreCapacity}u</span></div>
+              <div class="kv-cell steel-panel"><span class="kv-k">TAX / CRIME</span><span class="kv-v ${(ast.crimeLevel ?? 0) >= 40 ? 'text-red' : ''}">${ast.taxRate ?? 10}% • ${Math.round(ast.crimeLevel ?? 0)}%</span></div>
               <div class="kv-cell steel-panel"><span class="kv-k">FORCES</span><span class="kv-v text-amber">S:${shipsTotal} M:${mslTotal}</span></div>
             </div>`
           : hasIntel && ast.owner
@@ -272,12 +296,14 @@ export function renderAsteroidInspector(
           isPlayer
             ? (() => {
                 const canReinforceHere = playerColonies.some(
-                  (c) => c.id !== ast.id && c.stationedShips.scout + c.stationedShips.colony_ship + c.stationedShips.interceptor + c.stationedShips.frigate > 0
+                  (c) => c.id !== ast.id && totalShipsInBag(c.stationedShips) > 0
                 );
+                const canSendCargo = playerColonies.length >= 2 && (ast.stationedShips.freighter ?? 0) > 0 && localOre >= 1;
                 return `<button class="btn ${combatHere ? 'btn-danger' : 'btn-primary'}" data-action="${combatHere ? 'watch-battle' : 'enter-colony'}" data-id="${ast.id}">${battleHere ? '⚔ WATCH BATTLE' : fallingHere.length > 0 ? '▼ WATCH DEFENSE' : 'SURFACE VIEW'}</button>
                    <button class="btn ${hasEngineHere ? 'btn-amber' : ''}" data-action="start-thruster-target" data-id="${ast.id}" ${hasEngineHere ? '' : 'disabled'}>${ast.thrusterTarget ? 'RE-AIM THRUST' : 'AIM THRUSTER'}</button>
                    ${ast.thrusterTarget ? `<button class="btn btn-sm" data-action="stop-thruster" data-id="${ast.id}">CUT ENGINES</button>` : ''}
                    ${canReinforceHere ? `<button class="btn btn-green btn-sm" data-action="quick-reinforce" data-id="${ast.id}">REINFORCE HERE</button>` : ''}
+                   ${canSendCargo ? `<button class="btn btn-amber btn-sm" data-action="open-cargo-composer" data-id="${ast.id}">SEND CARGO</button>` : ''}
                    <button class="btn btn-sm" data-action="open-tab" data-tab="fleets">HANGAR & SILOS</button>`;
               })()
             : `
@@ -295,10 +321,10 @@ export function renderAsteroidInspector(
 
       ${
         !compactMobile
-          ? `<div class="col" style="margin-top:2px;"><span class="text-dim mono">MINERAL VEINS &amp; RESERVES</span>${oreRows}</div>`
+          ? `<div class="col" style="margin-top:2px;"><span class="text-dim mono">${isPlayer ? 'LOCAL STOCK / RESERVES' : 'MINERAL VEINS & RESERVES'}</span>${oreRows}</div>`
           : `<div class="col" style="margin-top:2px;">
               <button class="btn btn-sm w-full" style="justify-content:space-between;" data-action="toggle-mobile-minerals">
-                <span>MINERAL VEINS &amp; RESERVES</span>
+                <span>${isPlayer ? 'LOCAL ORE & RESERVES' : 'MINERAL VEINS & RESERVES'}</span>
                 <span>${showMobileMinerals ? '▲ HIDE' : '▼ SHOW'}</span>
               </button>
               ${showMobileMinerals ? `<div class="col" style="margin-top:4px;">${oreRows}</div>` : ''}
@@ -317,6 +343,10 @@ export function renderColonySidebar(
   const isPlayer = ast.owner === 'player';
   const faction = state.factions.player;
   const repairRate = isPlayer ? getColonyRepairRatePerSec(state, ast) : 0;
+  const localOre = Math.floor(totalOreInBag(ast.oreStock));
+  const stationedAgents = isPlayer
+    ? (state.agents ?? []).filter((a) => a.status === 'stationed' && a.asteroidId === ast.id)
+    : [];
 
   const selectedHtml = selectedBuilding
     ? renderSelectedBuildingCard(state, ast, selectedBuilding)
@@ -348,10 +378,57 @@ export function renderColonySidebar(
         <div class="kv-cell steel-panel"><span class="kv-k">POWER</span><span class="kv-v ${ast.powerProduced < ast.powerConsumed ? 'text-red' : 'text-cyan'}">${ast.powerProduced}/${ast.powerConsumed} MW</span></div>
         <div class="kv-cell steel-panel"><span class="kv-k">FOOD / POP</span><span class="kv-v ${ast.foodProduced < ast.population ? 'text-red' : 'text-green'}">${ast.foodProduced}/${Math.floor(ast.population)} (${ast.maxPopulation})</span></div>
         <div class="kv-cell steel-panel"><span class="kv-k">SHIELD</span><span class="kv-v text-cyan">${Math.round(ast.shieldCurrent)}/${ast.shieldMax}</span></div>
-        <div class="kv-cell steel-panel"><span class="kv-k">MORALE</span><span class="kv-v text-amber">${Math.round(ast.morale)}%</span></div>
+        <div class="kv-cell steel-panel"><span class="kv-k">MORALE / CRIME</span><span class="kv-v ${(ast.crimeLevel ?? 0) >= 40 ? 'text-red' : 'text-amber'}">${Math.round(ast.morale)}% / ${Math.round(ast.crimeLevel ?? 0)}%</span></div>
       </div>
+      ${
+        isPlayer
+          ? `<div class="col" style="gap:5px;margin-top:2px;">
+              <div class="row-between mono" style="font-size:11px;">
+                <span class="text-dim">TAX RATE: <strong class="text-amber">${ast.taxRate ?? 10}%</strong></span>
+                <div class="row" style="gap:3px;flex-wrap:nowrap;">
+                  ${[0, 5, 10, 15, 20]
+                    .map(
+                      (r) => `<button class="btn btn-sm ${(ast.taxRate ?? 10) === r ? 'btn-active' : ''}" style="min-height:24px;padding:2px 6px;font-size:10px;" data-action="set-tax-rate" data-id="${ast.id}" data-rate="${r}">${r}%</button>`
+                    )
+                    .join('')}
+                </div>
+              </div>
+              <div class="row-between mono" style="font-size:11px;">
+                <span class="text-dim">VAULT: <strong class="${localOre >= ast.oreCapacity * 0.9 ? 'text-amber' : 'text-cyan'}">${localOre}/${ast.oreCapacity}u</strong></span>
+                <div class="row" style="gap:3px;flex-wrap:nowrap;">
+                  ${(
+                    [
+                      ['exporter', 'EXP'],
+                      ['balanced', 'BAL'],
+                      ['depot', 'DEP'],
+                    ] as [LogisticsRole, string][]
+                  )
+                    .map(
+                      ([role, lbl]) => `<button class="btn btn-sm ${ast.logisticsRole === role ? 'btn-active' : ''}" style="min-height:24px;padding:2px 6px;font-size:10px;" data-action="set-logistics-role" data-id="${ast.id}" data-role="${role}">${lbl}</button>`
+                    )
+                    .join('')}
+                </div>
+              </div>
+            </div>`
+          : ''
+      }
       ${repairRate > 0 ? `<div class="tag tag-alliance">REPAIR BAY ONLINE: +${repairRate.toFixed(1)} HP/s</div>` : ''}
+      ${(ast.plagueTimer ?? 0) > 0 ? `<div class="tag tag-war">BIO-PLAGUE: ${Math.ceil(ast.plagueTimer)}s — BUILD MED BAY!</div>` : ''}
       ${ast.empStormTimer > 0 ? `<div class="tag tag-war">EMP DISRUPTION: ${Math.ceil(ast.empStormTimer)}s</div>` : ''}
+      ${
+        stationedAgents.length > 0
+          ? `<div class="col" style="gap:3px;">
+              ${stationedAgents
+                .map(
+                  (a) => `<div class="tag" style="border-color:${a.color};color:${a.color};justify-content:space-between;">
+                    <span>★${a.skill} ${escapeHtml(a.name)}</span>
+                    <span>${AGENT_ROLES[a.role].short}</span>
+                  </div>`
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
     </div>
 
     ${selectedHtml}
@@ -371,7 +448,8 @@ export function renderColonySidebar(
 
     <div class="panel-section inset-box">
       <div class="section-header">
-        <span class="section-title">Mineral Veins &amp; Reserves</span>
+        <span class="section-title">${isPlayer ? 'Local Ore Vault & Veins' : 'Mineral Veins & Reserves'}</span>
+        ${isPlayer && (ast.stationedShips.freighter ?? 0) > 0 ? `<button class="btn btn-sm btn-amber" data-action="open-cargo-composer" data-id="${ast.id}">SHIP ORE</button>` : ''}
       </div>
       <div class="col">${renderAsteroidMineralsPanel(ast)}</div>
     </div>
@@ -415,34 +493,33 @@ export function renderSelectedBuildingCard(
           ${activeMq ? renderQueueStatusBar('FABRICATING', WARHEADS[activeMq.warhead].name, activeMq.progress, ast.missileQueue.length, '') : ''}
           <span class="text-dim mono">FABRICATE WARHEAD (QUEUE: ${ast.missileQueue.length}/6)</span>
           <div class="action-grid">
-            ${(['standard', 'emp', 'cluster', 'nuclear'] as WarheadType[])
-              .map((w) => {
-                const wd = WARHEADS[w];
-                const locked = Boolean(wd.requiresBlueprint && !f.blueprints.includes(wd.requiresBlueprint));
-                return `<button class="btn btn-sm" data-action="queue-missile" data-id="${ast.id}" data-warhead="${w}" ${locked ? 'disabled' : ''}>
-                  +${wd.short} (${ast.missiles[w]}) • ${wd.costCredits}Cr
-                </button>`;
-              })
-              .join('')}
+            ${WARHEAD_LIST.map((w) => {
+              const wd = WARHEADS[w];
+              const locked = Boolean(wd.requiresBlueprint && !f.blueprints.includes(wd.requiresBlueprint));
+              return `<button class="btn btn-sm" data-action="queue-missile" data-id="${ast.id}" data-warhead="${w}" ${locked ? 'disabled' : ''}>
+                +${wd.short} (${ast.missiles[w] ?? 0}) • ${wd.costCredits}Cr
+              </button>`;
+            }).join('')}
           </div>
-          <button class="btn btn-danger btn-sm w-full" data-action="start-missile-target" data-id="${ast.id}">LAUNCH WARHEAD AT TARGET</button>
+          <button class="btn btn-danger btn-sm w-full" data-action="start-missile-target" data-id="${ast.id}">COMPOSE &amp; LAUNCH WAVE</button>
         </div>`;
     } else if (b.type === 'shipyard') {
       const activeSq = ast.shipQueue[0];
+      const hasBarracks = ast.buildings.some((x) => x.type === 'troop_barracks' && x.buildProgress >= 1 && x.enabled);
       specialControls = `
         <div class="col" style="margin-top:4px;">
           ${activeSq ? renderQueueStatusBar('CONSTRUCTING', SHIPS[activeSq.shipClass].name, activeSq.progress, ast.shipQueue.length, 'cyan') : ''}
           <span class="text-dim mono">CONSTRUCT SHIP (QUEUE: ${ast.shipQueue.length}/6)</span>
           <div class="action-grid">
-            ${(['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[])
-              .map((cls) => {
-                const sd = SHIPS[cls];
-                const locked = Boolean(sd.requiresBlueprint && !f.blueprints.includes(sd.requiresBlueprint));
-                return `<button class="btn btn-sm" data-action="queue-ship" data-id="${ast.id}" data-ship="${cls}" ${locked ? 'disabled' : ''}>
-                  +${sd.short} (${ast.stationedShips[cls]}) • ${sd.costCredits}Cr
-                </button>`;
-              })
-              .join('')}
+            ${SHIP_CLASS_LIST.map((cls) => {
+              const sd = SHIPS[cls];
+              const locked =
+                Boolean(sd.requiresBlueprint && !f.blueprints.includes(sd.requiresBlueprint)) ||
+                Boolean(sd.requiresBuilding === 'troop_barracks' && !hasBarracks);
+              return `<button class="btn btn-sm" data-action="queue-ship" data-id="${ast.id}" data-ship="${cls}" ${locked ? 'disabled' : ''}>
+                +${sd.short} (${ast.stationedShips[cls] ?? 0}) • ${sd.costCredits}Cr
+              </button>`;
+            }).join('')}
           </div>
         </div>`;
     } else if (b.type === 'asteroid_engine') {
@@ -452,11 +529,15 @@ export function renderSelectedBuildingCard(
           <button class="btn btn-sm" data-action="stop-thruster" data-id="${ast.id}">CUT THRUST</button>
         </div>`;
     } else if (b.type === 'spy_uplink') {
-      specialControls = `<button class="btn btn-primary btn-sm w-full" data-action="open-tab" data-tab="diplomacy">OPEN ESPIONAGE OPS</button>`;
+      specialControls = `<button class="btn btn-primary btn-sm w-full" data-action="open-tab" data-tab="diplomacy">OPEN ESPIONAGE &amp; AGENTS</button>`;
+    } else if (b.type === 'sensor_array') {
+      specialControls = `<div class="tag tag-alliance">RADAR COVERAGE: ${getColonySensorRadius(state, ast)}u (STEALTH DETECTION ONLINE)</div>`;
+    } else if (b.type === 'ore_silo') {
+      specialControls = `<div class="tag">COLONY VAULT: ${Math.floor(totalOreInBag(ast.oreStock))}/${ast.oreCapacity}u (+240u)</div>`;
     } else if (b.type === 'repair_bay') {
       const dmgCount = ast.buildings.filter((item) => item.buildProgress >= 1 && item.hp < item.maxHp).length;
       specialControls = `<div class="tag ${dmgCount > 0 ? 'tag-alliance' : ''}">
-        ${dmgCount > 0 ? `AUTO-REPAIRING ${dmgCount} DAMAGED STRUCTURE${dmgCount > 1 ? 'S' : ''} (+${repairRate.toFixed(1)} HP/s)` : 'STANDBY — ALL STRUCTURES AT 100% HP'}
+        ${dmgCount > 0 ? `AUTO-REPAIRING ${dmgCount} STRUCTURE${dmgCount > 1 ? 'S' : ''} (+${repairRate.toFixed(1)} HP/s)` : 'STANDBY — ALL STRUCTURES AT 100% HP'}
       </div>`;
     }
   }
@@ -498,6 +579,8 @@ export function renderTetraCorpOverlay(state: GameState): string {
   const mult = getOreSellMultiplier(state);
   const f = state.factions.player;
   const progressPct = Math.min(100, Math.round(((m.totalSales + f.credits) / m.quotaTarget) * 100));
+  const playerColonies = getFactionColonies(state, 'player');
+  const enemyColonies = state.asteroids.filter((a) => a.owner && a.owner !== 'player');
 
   const marketRows = ORE_LIST.map((ore) => {
     const def = ORES[ore];
@@ -539,26 +622,77 @@ export function renderTetraCorpOverlay(state: GameState): string {
     })
     .join('');
 
-  const advisorCards = (Object.keys(ADVISORS) as AdvisorId[])
-    .map((id) => {
-      const adv = ADVISORS[id];
-      const hired = m.hiredAdvisors.includes(id);
+  const allAgents = state.agents ?? [];
+  const activeAgents = allAgents.filter((a) => a.status !== 'available');
+  const availableAgents = allAgents.filter((a) => a.status === 'available');
+
+  const activeAgentCards =
+    activeAgents.length === 0
+      ? '<div class="panel-section inset-box text-dim mono" style="grid-column:1/-1;">No physical agents currently on payroll. Recruit specialists below and station them on colonies (or infiltrate Spies onto enemy rocks!).</div>'
+      : activeAgents
+          .map((ag) => {
+            const rdef = AGENT_ROLES[ag.role];
+            const curAst = ag.asteroidId ? state.asteroids.find((a) => a.id === ag.asteroidId) : null;
+            const tgtAst = ag.targetAsteroidId ? state.asteroids.find((a) => a.id === ag.targetAsteroidId) : null;
+            const stars = '★'.repeat(ag.skill);
+            const statusLine =
+              ag.status === 'captured'
+                ? `<span class="tag tag-war">CAPTURED BY ${escapeHtml(ag.capturedBy ? state.factions[ag.capturedBy].name : 'ALIENS')}</span>`
+                : ag.status === 'in_transit'
+                  ? `<span class="tag tag-amber">IN TRANSIT → ${escapeHtml(tgtAst?.name ?? '?')} (${Math.ceil(ag.transitTimer)}s)</span>`
+                  : ag.status === 'undercover'
+                    ? `<span class="tag tag-war">UNDERCOVER @ ${escapeHtml(curAst?.name ?? '?')}</span>`
+                    : `<span class="tag tag-alliance">STATIONED @ ${escapeHtml(curAst?.name ?? '?')}</span>`;
+
+            const assignTargets = ag.role === 'spy' ? [...playerColonies, ...enemyColonies] : playerColonies;
+            const assignControl =
+              ag.status === 'captured'
+                ? `<button class="btn btn-sm btn-amber" data-action="ransom-agent" data-agent="${ag.id}" ${f.credits < Math.max(250, ag.ransomCost) ? 'disabled' : ''}>RANSOM (${Math.max(250, ag.ransomCost)} Cr)</button>`
+                : `<select class="btn btn-sm agent-assign-select" data-agent="${ag.id}" style="flex:1;min-width:130px;">
+                    <option value="">-- Reassign / ${ag.role === 'spy' ? 'Infiltrate' : 'Transfer'} --</option>
+                    ${assignTargets
+                      .map((ast) => {
+                        const isEnemy = ast.owner !== 'player';
+                        const selected = ag.status !== 'in_transit' && ag.asteroidId === ast.id;
+                        return `<option value="${ast.id}" ${selected ? 'selected' : ''}>${isEnemy ? '🕵 INFILTRATE: ' : '🏠 '}${escapeHtml(ast.name)}${isEnemy && ast.owner ? ` (${escapeHtml(state.factions[ast.owner].name)})` : ''}</option>`;
+                      })
+                      .join('')}
+                  </select>`;
+
+            return `<div class="panel-section steel-panel">
+              <div class="row-between">
+                <div>
+                  <strong style="color:${rdef.color}">${escapeHtml(ag.name)}</strong>
+                  <div class="text-dim mono" style="font-size:11px;">${rdef.label} • <span class="text-amber">${stars}</span></div>
+                </div>
+                <span class="mono text-dim">-${ag.upkeepPerDay} Cr/d</span>
+              </div>
+              <div class="row-between" style="gap:6px;">${statusLine}</div>
+              <div class="text-dim" style="font-size:11.5px;">${rdef.effectText}</div>
+              <div class="row" style="gap:5px;">
+                ${assignControl}
+                <button class="btn btn-sm btn-danger" data-action="dismiss-agent" data-agent="${ag.id}">DISMISS</button>
+              </div>
+            </div>`;
+          })
+          .join('');
+
+  const availableAgentCards = availableAgents
+    .map((ag) => {
+      const rdef = AGENT_ROLES[ag.role];
+      const stars = '★'.repeat(ag.skill);
       return `<div class="panel-section steel-panel">
         <div class="row-between">
           <div>
-            <strong style="color:${adv.color}">${adv.name}</strong>
-            <div class="text-dim mono" style="font-size:11px;">${adv.role}</div>
+            <strong style="color:${rdef.color}">${escapeHtml(ag.name)}</strong>
+            <div class="text-dim mono" style="font-size:11px;">${rdef.label} • <span class="text-amber">${stars}</span></div>
           </div>
-          <span class="mono text-dim">-${adv.upkeepPerDay} Cr/d</span>
+          <span class="mono text-dim">-${ag.upkeepPerDay} Cr/d</span>
         </div>
-        <div class="text-dim">${adv.bonusText}</div>
+        <div class="text-dim" style="font-size:11.5px;">${rdef.effectText}</div>
         <div class="row-between">
-          <span class="mono text-amber">Sign: ${adv.hireCost} Cr</span>
-          ${
-            hired
-              ? `<button class="btn btn-sm btn-danger" data-action="dismiss-advisor" data-adv="${id}">DISMISS</button>`
-              : `<button class="btn btn-sm btn-green" data-action="hire-advisor" data-adv="${id}" ${f.credits < adv.hireCost ? 'disabled' : ''}>HIRE</button>`
-          }
+          <span class="mono text-amber">Sign: ${ag.hireCost} Cr</span>
+          <button class="btn btn-sm btn-green" data-action="hire-agent" data-agent="${ag.id}" ${f.credits < ag.hireCost ? 'disabled' : ''}>RECRUIT</button>
         </div>
       </div>`;
     })
@@ -610,11 +744,20 @@ export function renderTetraCorpOverlay(state: GameState): string {
           </div>
         </div>
 
+        <div class="section-header">
+          <span class="section-title">Active Physical Agents (${activeAgents.length})</span>
+          <span class="text-dim mono">STATIONED ON COLONIES</span>
+        </div>
+        <div class="cards-grid">${activeAgentCards}</div>
+
+        <div class="section-header">
+          <span class="section-title">Specialist Recruitment Pool (${availableAgents.length})</span>
+          <span class="text-dim mono">COURIER DEPLOYMENT</span>
+        </div>
+        <div class="cards-grid">${availableAgentCards}</div>
+
         <div class="section-header"><span class="section-title">Sci-Tek Blueprint Licensing (Available Anytime)</span></div>
         <div class="cards-grid">${bpCards}</div>
-
-        <div class="section-header"><span class="section-title">Sector Command Advisors</span></div>
-        <div class="cards-grid">${advisorCards}</div>
       </div>
     </div>
   `;
@@ -626,6 +769,11 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
   const chosenSpyTarget =
     enemyAsteroids.find((a) => a.id === spyTargetAsteroidId) ?? enemyAsteroids[0] ?? null;
   const hasSpyArray = countFactionBuildings(state, 'player', 'spy_uplink') > 0;
+  const undercoverSpy = chosenSpyTarget
+    ? (state.agents ?? []).find(
+        (a) => a.role === 'spy' && a.status === 'undercover' && a.asteroidId === chosenSpyTarget.id
+      ) ?? null
+    : null;
 
   const inboxHtml =
     inbox.length > 0
@@ -656,6 +804,7 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
 
   const factionCards = AI_FACTION_IDS.map((fid) => {
     const f = state.factions[fid];
+    if (!f) return '';
     const tpl = FACTION_TEMPLATES[fid];
     const colonies = getFactionColonies(state, fid).length;
     const relPct = Math.round(((f.relationToPlayer + 100) / 200) * 100);
@@ -668,6 +817,25 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
     const allyEval = evaluateDiplomaticProposal(state, fid, 'alliance');
     const peaceEval = evaluateDiplomaticProposal(state, fid, 'peace');
     const tributeEval = evaluateDiplomaticProposal(state, fid, 'demand_tribute');
+    const canDirectTrade = f.alive && f.treatyWithPlayer !== 'war' && f.treatyWithPlayer !== 'hostile';
+
+    // AI-vs-AI diplomatic posture badges
+    const aiWars: string[] = [];
+    const aiAllies: string[] = [];
+    for (const other of AI_FACTION_IDS) {
+      if (other === fid || !state.factions[other]?.alive) continue;
+      const tr = getFactionTreaty(state, fid, other);
+      if (tr === 'war') aiWars.push(state.factions[other].name.split(' ')[0]);
+      else if (tr === 'alliance' || tr === 'trade') aiAllies.push(state.factions[other].name.split(' ')[0]);
+    }
+    const aiMatrixLine =
+      aiWars.length > 0 || aiAllies.length > 0
+        ? `<div class="mono text-dim" style="font-size:10.5px;">
+            ${aiWars.length > 0 ? `<span class="text-red">⚔ WAR: ${escapeHtml(aiWars.join(', '))}</span>` : ''}
+            ${aiWars.length > 0 && aiAllies.length > 0 ? ' • ' : ''}
+            ${aiAllies.length > 0 ? `<span class="text-green">★ PACT: ${escapeHtml(aiAllies.join(', '))}</span>` : ''}
+          </div>`
+        : '';
 
     const pendingBanner = pending
       ? (() => {
@@ -699,8 +867,9 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
             <strong style="color:${f.color};font-size:15px;">${f.name}</strong>
             <span class="tag ${treatyTagClass}">${f.alive ? f.treatyWithPlayer.replace('_', ' ') : 'ELIMINATED'}</span>
           </div>
-          <div class="text-dim mono" style="font-size:11px;">${tpl.species} • ${colonies} ${colonies === 1 ? 'Colony' : 'Colonies'}</div>
+          <div class="text-dim mono" style="font-size:11px;">${tpl.species} • ${colonies} ${colonies === 1 ? 'Colony' : 'Colonies'} • Seeks <span style="color:${ORES[f.preferredOre].color}">${ORES[f.preferredOre].short}</span></div>
           <div class="text-dim" style="font-size:12px;margin-top:3px;">${tpl.bio}</div>
+          ${aiMatrixLine}
         </div>
       </div>
 
@@ -716,6 +885,9 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
         </div>
         ${pendingBanner}
         <div class="action-grid">
+          <button class="btn btn-sm btn-amber" style="grid-column:span 2;" data-action="open-alien-trade" data-faction="${fid}" ${canDirectTrade ? '' : 'disabled'}>
+            TRADE ORES / TECH (${Math.round(f.credits)} Cr)
+          </button>
           <button class="btn btn-sm" data-action="open-diplo-proposal" data-faction="${fid}" data-act="gift" ${giftEval.allowed ? '' : 'disabled'}>
             ${f.giftCooldownDays > 0 ? `AID (${Math.ceil(f.giftCooldownDays)}d)` : 'SEND AID'}
           </button>
@@ -747,7 +919,13 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
     <div class="panel-section inset-box">
       <div class="section-header">
         <span class="section-title">Covert Espionage Operations</span>
-        <span class="tag ${hasSpyArray ? 'tag-alliance' : 'tag-amber'}">${hasSpyArray ? 'INTEL ARRAY ONLINE' : 'RECON ONLY (BUILD INTEL ARRAY)'}</span>
+        <span class="tag ${hasSpyArray || undercoverSpy ? 'tag-alliance' : 'tag-amber'}">${
+          undercoverSpy
+            ? `🕵 UNDERCOVER: ${escapeHtml(undercoverSpy.name)} ★${undercoverSpy.skill}`
+            : hasSpyArray
+              ? 'INTEL ARRAY ONLINE'
+              : 'RECON ONLY (BUILD INTEL ARRAY OR INFILTRATE SPY)'
+        }</span>
       </div>
       ${
         enemyAsteroids.length === 0
@@ -757,18 +935,25 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
           <span class="mono text-dim">TARGET OUTPOST:</span>
           <select id="spy-target-select" class="btn btn-sm" style="flex:1;max-width:300px;">
             ${enemyAsteroids
-              .map(
-                (a) =>
-                  `<option value="${a.id}" ${chosenSpyTarget?.id === a.id ? 'selected' : ''}>${escapeHtml(a.name)} (${escapeHtml(state.factions[a.owner!].name)})</option>`
-              )
+              .map((a) => {
+                const hasSpyHere = (state.agents ?? []).some(
+                  (ag) => ag.role === 'spy' && ag.status === 'undercover' && ag.asteroidId === a.id
+                );
+                return `<option value="${a.id}" ${chosenSpyTarget?.id === a.id ? 'selected' : ''}>${hasSpyHere ? '🕵 ' : ''}${escapeHtml(a.name)} (${escapeHtml(state.factions[a.owner!].name)})</option>`;
+              })
               .join('')}
           </select>
         </div>
+        ${
+          undercoverSpy
+            ? `<div class="text-green mono" style="font-size:11px;">Undercover asset ${escapeHtml(undercoverSpy.name)} (★${undercoverSpy.skill}) boosts op odds +${undercoverSpy.skill * 8}% &amp; cuts trace risk${undercoverSpy.cooldown > 0 ? ` • Laying low ${Math.ceil(undercoverSpy.cooldown)}s` : ''}. Warning: detection risks capture!</div>`
+            : ''
+        }
         <div class="cards-grid">
           ${(Object.keys(ESPIONAGE_OPS) as EspionageOpType[])
             .map((opId) => {
               const op = ESPIONAGE_OPS[opId];
-              const blocked = !hasSpyArray && opId !== 'recon';
+              const blocked = (!hasSpyArray && !undercoverSpy && opId !== 'recon') || (undercoverSpy ? undercoverSpy.cooldown > 0 : false);
               return `<div class="panel-section steel-panel">
                 <div class="row-between">
                   <strong class="mono">${op.name}</strong>
@@ -788,7 +973,7 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
   return `
     <div class="overlay-screen">
       <div class="overlay-header">
-        <span class="overlay-title">DIPLOMACY & COVERT INTEL</span>
+        <span class="overlay-title">DIPLOMACY, TRADE &amp; COVERT INTEL</span>
         <button class="btn btn-sm" data-action="close-overlay">✕ CLOSE</button>
       </div>
       <div class="overlay-body">
@@ -802,9 +987,14 @@ export function renderDiplomacyOverlay(state: GameState, spyTargetAsteroidId: st
 
 export function renderFleetsOverlay(state: GameState): string {
   const colonies = getFactionColonies(state, 'player');
-  const activeMissiles = state.missiles;
-  const activeFleets = state.fleets;
+  const visibleMissiles = state.missiles.filter(
+    (m) => m.owner === 'player' || isPointInPlayerSensors(state, m.x, m.y, m.cloaked)
+  );
+  const visibleFleets = state.fleets.filter(
+    (flt) => flt.owner === 'player' || isPointInPlayerSensors(state, flt.x, flt.y, flt.cloaked)
+  );
   const activeBattles = state.battles ?? [];
+  const bps = state.factions.player.blueprints;
 
   const battlesHtml =
     activeBattles.length > 0
@@ -841,7 +1031,7 @@ export function renderFleetsOverlay(state: GameState): string {
   return `
     <div class="overlay-screen">
       <div class="overlay-header">
-        <span class="overlay-title">FLEET & ORDNANCE COMMAND</span>
+        <span class="overlay-title">FLEET, CARGO &amp; ORDNANCE COMMAND</span>
         <button class="btn btn-sm" data-action="close-overlay">✕ CLOSE</button>
       </div>
       <div class="overlay-body">
@@ -851,39 +1041,55 @@ export function renderFleetsOverlay(state: GameState): string {
             .map((c) => {
               const hasYard = c.buildings.some((b) => b.type === 'shipyard' && b.buildProgress >= 1);
               const hasSilo = c.buildings.some((b) => b.type === 'missile_silo' && b.buildProgress >= 1);
+              const hasBarracks = c.buildings.some((b) => b.type === 'troop_barracks' && b.buildProgress >= 1);
               const activeShip = c.shipQueue[0];
               const activeMissile = c.missileQueue[0];
+              const combatCount =
+                c.stationedShips.interceptor +
+                c.stationedShips.bomber +
+                c.stationedShips.frigate +
+                c.stationedShips.cruiser +
+                c.stationedShips.assault_pod;
+              const totalShips = totalShipsInBag(c.stationedShips);
+              const totalMsls = totalMissilesInBag(c.missiles);
+              const localOre = Math.floor(totalOreInBag(c.oreStock));
+
               return `<div class="panel-section steel-panel">
                 <div class="section-header">
-                  <span class="section-title text-cyan">${escapeHtml(c.name)}</span>
+                  <span class="section-title text-cyan">${escapeHtml(c.name)} <span class="text-dim">[${c.logisticsRole.slice(0, 3).toUpperCase()}]</span></span>
                   <button class="btn btn-sm" data-action="enter-colony" data-id="${c.id}">SURFACE</button>
                 </div>
                 <div class="kv-grid">
-                  <div class="kv-cell inset-box"><span class="kv-k">SCOUTS / COLONY</span><span class="kv-v">${c.stationedShips.scout} / ${c.stationedShips.colony_ship}</span></div>
-                  <div class="kv-cell inset-box"><span class="kv-k">INT / FRIGATE</span><span class="kv-v">${c.stationedShips.interceptor} / ${c.stationedShips.frigate}</span></div>
-                  <div class="kv-cell inset-box"><span class="kv-k">HE / EMP</span><span class="kv-v">${c.missiles.standard} / ${c.missiles.emp}</span></div>
-                  <div class="kv-cell inset-box"><span class="kv-k">CLU / NUKE</span><span class="kv-v">${c.missiles.cluster} / ${c.missiles.nuclear}</span></div>
+                  <div class="kv-cell inset-box"><span class="kv-k">SCT / FRT / COL</span><span class="kv-v">${c.stationedShips.scout} / ${c.stationedShips.freighter} / ${c.stationedShips.colony_ship}</span></div>
+                  <div class="kv-cell inset-box"><span class="kv-k">INT / BMB / POD</span><span class="kv-v">${c.stationedShips.interceptor} / ${c.stationedShips.bomber} / ${c.stationedShips.assault_pod}</span></div>
+                  <div class="kv-cell inset-box"><span class="kv-k">FRG / CRS</span><span class="kv-v">${c.stationedShips.frigate} / ${c.stationedShips.cruiser}</span></div>
+                  <div class="kv-cell inset-box"><span class="kv-k">MISSILES / ORE</span><span class="kv-v">${totalMsls} msl • ${localOre}/${c.oreCapacity}u</span></div>
                 </div>
                 ${activeShip ? renderQueueStatusBar('SHIPYARD', SHIPS[activeShip.shipClass].name, activeShip.progress, c.shipQueue.length, 'cyan') : ''}
                 ${activeMissile ? renderQueueStatusBar('SILO', WARHEADS[activeMissile.warhead].name, activeMissile.progress, c.missileQueue.length, '') : ''}
                 <div class="action-grid">
                   <button class="btn btn-sm btn-primary" data-action="start-fleet-target" data-id="${c.id}" data-mission="scout" ${c.stationedShips.scout <= 0 ? 'disabled' : ''}>SEND SCOUT</button>
                   <button class="btn btn-sm btn-green" data-action="start-fleet-target" data-id="${c.id}" data-mission="colonize" ${c.stationedShips.colony_ship <= 0 ? 'disabled' : ''}>COLONIZE</button>
-                  <button class="btn btn-sm btn-amber" data-action="start-fleet-target" data-id="${c.id}" data-mission="attack" ${c.stationedShips.interceptor + c.stationedShips.frigate <= 0 ? 'disabled' : ''}>DISPATCH RAID</button>
-                  <button class="btn btn-sm btn-primary" data-action="start-fleet-target" data-id="${c.id}" data-mission="reinforce" ${colonies.length < 2 || c.stationedShips.interceptor + c.stationedShips.frigate + c.stationedShips.scout <= 0 ? 'disabled' : ''}>REINFORCE</button>
-                  <button class="btn btn-sm btn-danger" style="grid-column:span 2;" data-action="start-missile-target" data-id="${c.id}" ${c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear <= 0 || !hasSilo ? 'disabled' : ''}>FIRE MISSILE</button>
+                  <button class="btn btn-sm btn-amber" data-action="start-fleet-target" data-id="${c.id}" data-mission="attack" ${combatCount <= 0 ? 'disabled' : ''}>DISPATCH RAID</button>
+                  <button class="btn btn-sm btn-primary" data-action="start-fleet-target" data-id="${c.id}" data-mission="reinforce" ${colonies.length < 2 || totalShips <= 0 ? 'disabled' : ''}>REINFORCE</button>
+                  <button class="btn btn-sm" data-action="open-cargo-composer" data-id="${c.id}" ${colonies.length < 2 || c.stationedShips.freighter <= 0 || localOre <= 0 ? 'disabled' : ''}>SEND CARGO</button>
+                  <button class="btn btn-sm btn-danger" data-action="start-missile-target" data-id="${c.id}" ${totalMsls <= 0 || !hasSilo ? 'disabled' : ''}>FIRE MISSILE</button>
                 </div>
                 ${hasYard ? `<div class="row" style="gap:4px;">
-                  <button class="btn btn-sm" data-action="queue-ship" data-id="${c.id}" data-ship="scout">+SCT</button>
-                  <button class="btn btn-sm" data-action="queue-ship" data-id="${c.id}" data-ship="colony_ship">+COL</button>
-                  <button class="btn btn-sm" data-action="queue-ship" data-id="${c.id}" data-ship="interceptor">+INT</button>
-                  <button class="btn btn-sm" data-action="queue-ship" data-id="${c.id}" data-ship="frigate" ${state.factions.player.blueprints.includes('frigate_hull') ? '' : 'disabled'}>+FRG</button>
+                  ${SHIP_CLASS_LIST.map((cls) => {
+                    const sd = SHIPS[cls];
+                    const locked =
+                      (sd.requiresBlueprint && !bps.includes(sd.requiresBlueprint)) ||
+                      (sd.requiresBuilding === 'troop_barracks' && !hasBarracks);
+                    return `<button class="btn btn-sm" data-action="queue-ship" data-id="${c.id}" data-ship="${cls}" ${locked ? 'disabled' : ''} title="${sd.name} (${sd.costCredits} Cr)">+${sd.short}</button>`;
+                  }).join('')}
                 </div>` : ''}
                 ${hasSilo ? `<div class="row" style="gap:4px;">
-                  <button class="btn btn-sm" data-action="queue-missile" data-id="${c.id}" data-warhead="standard">+HE</button>
-                  <button class="btn btn-sm" data-action="queue-missile" data-id="${c.id}" data-warhead="emp" ${state.factions.player.blueprints.includes('emp_warhead') ? '' : 'disabled'}>+EMP</button>
-                  <button class="btn btn-sm" data-action="queue-missile" data-id="${c.id}" data-warhead="cluster" ${state.factions.player.blueprints.includes('cluster_warhead') ? '' : 'disabled'}>+CLU</button>
-                  <button class="btn btn-sm" data-action="queue-missile" data-id="${c.id}" data-warhead="nuclear" ${state.factions.player.blueprints.includes('nuclear_warhead') ? '' : 'disabled'}>+NUK</button>
+                  ${WARHEAD_LIST.map((wh) => {
+                    const wd = WARHEADS[wh];
+                    const locked = wd.requiresBlueprint && !bps.includes(wd.requiresBlueprint);
+                    return `<button class="btn btn-sm" data-action="queue-missile" data-id="${c.id}" data-warhead="${wh}" ${locked ? 'disabled' : ''} title="${wd.name} (${wd.costCredits} Cr)">+${wd.short}</button>`;
+                  }).join('')}
                 </div>` : ''}
               </div>`;
             })
@@ -891,18 +1097,19 @@ export function renderFleetsOverlay(state: GameState): string {
         </div>
 
         <div class="panel-section inset-box">
-          <div class="section-header"><span class="section-title">Active Sector Contacts (${activeFleets.length} Fleets • ${activeMissiles.length + (state.surfaceMissiles ?? []).length} Missiles)</span></div>
+          <div class="section-header"><span class="section-title">Sensor Contacts (${visibleFleets.length} Fleets • ${visibleMissiles.length + (state.surfaceMissiles ?? []).length} Missiles)</span></div>
           ${
-            activeFleets.length === 0 && activeMissiles.length === 0 && (state.surfaceMissiles ?? []).length === 0
-              ? '<div class="text-dim mono">No active ships or ordnance in transit.</div>'
+            visibleFleets.length === 0 && visibleMissiles.length === 0 && (state.surfaceMissiles ?? []).length === 0
+              ? '<div class="text-dim mono">No detected ships or ordnance within sensor coverage.</div>'
               : `
-                ${activeFleets
+                ${visibleFleets
                   .map((flt) => {
                     const target = state.asteroids.find((a) => a.id === flt.targetAsteroidId);
                     const f = state.factions[flt.owner];
-                    const cnt = flt.ships.scout + flt.ships.colony_ship + flt.ships.interceptor + flt.ships.frigate;
+                    const cnt = totalShipsInBag(flt.ships);
+                    const cargoAmt = flt.cargo ? Math.round(totalOreInBag(flt.cargo)) : 0;
                     return `<div class="row-between mono" style="font-size:12px;">
-                      <span style="color:${f.color}">[${f.name}] ${flt.mission.toUpperCase()} (${cnt} ships) → ${escapeHtml(target?.name ?? 'Unknown')}</span>
+                      <span style="color:${f.color}">[${f.name}] ${flt.cloaked ? 'CLOAKED ' : ''}${flt.mission.toUpperCase()} (${cnt} ships${cargoAmt > 0 ? `, ${cargoAmt}u ore` : ''}) → ${escapeHtml(target?.name ?? 'Unknown')}</span>
                       <div class="row" style="gap:4px;flex-wrap:nowrap;">
                         ${flt.owner === 'player' ? `<button class="btn btn-sm btn-primary" data-action="start-redirect-fleet" data-fleet="${flt.id}">REDIRECT</button>` : ''}
                         <button class="btn btn-sm" data-action="focus-asteroid" data-id="${flt.targetAsteroidId}">LOCATE</button>
@@ -920,12 +1127,13 @@ export function renderFleetsOverlay(state: GameState): string {
                     </div>`;
                   })
                   .join('')}
-                ${activeMissiles
+                ${visibleMissiles
                   .map((m) => {
                     const target = state.asteroids.find((a) => a.id === m.targetAsteroidId);
                     const f = state.factions[m.owner];
+                    const ch = MISSILE_CHASSIS[m.chassis ?? 'standard'];
                     return `<div class="row-between mono" style="font-size:12px;">
-                      <span class="text-red">[MISSILE • ${WARHEADS[m.warhead].short}] ${f.name} → ${escapeHtml(target?.name ?? 'Unknown')}</span>
+                      <span class="text-red">[${ch.short} • ${WARHEADS[m.warhead].short}] ${f.name} → ${escapeHtml(target?.name ?? 'Unknown')}</span>
                       <button class="btn btn-sm" data-action="focus-asteroid" data-id="${m.targetAsteroidId}">LOCATE</button>
                     </div>`;
                   })
@@ -939,13 +1147,23 @@ export function renderFleetsOverlay(state: GameState): string {
 }
 
 export function renderLogAndSettingsOverlay(state: GameState): string {
+  const hazardBanner = state.activeHazard
+    ? `<div class="panel-section steel-panel" style="border-color:var(--amber);">
+        <div class="row-between">
+          <strong class="mono text-amber">⚠ ACTIVE SECTOR HAZARD: ${escapeHtml(state.activeHazard.label)}</strong>
+          <span class="tag tag-amber">${Math.ceil(state.activeHazard.remainingSeconds)}s LEFT</span>
+        </div>
+      </div>`
+    : '';
+
   return `
     <div class="overlay-screen">
       <div class="overlay-header">
-        <span class="overlay-title">SECTOR LOG & COMMAND SETTINGS</span>
+        <span class="overlay-title">SECTOR LOG &amp; COMMAND SETTINGS</span>
         <button class="btn btn-sm" data-action="close-overlay">✕ CLOSE</button>
       </div>
       <div class="overlay-body">
+        ${hazardBanner}
         <div class="panel-section steel-panel">
           <div class="section-header"><span class="section-title">Tactical Preferences</span></div>
           <div class="action-grid">
@@ -953,6 +1171,7 @@ export function renderLogAndSettingsOverlay(state: GameState): string {
             <button class="btn btn-sm ${state.settings.autoPauseOnConvoy ? 'btn-active' : ''}" data-action="toggle-setting" data-key="autoPauseOnConvoy">AUTO-PAUSE CONVOY: ${state.settings.autoPauseOnConvoy ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm ${state.settings.autoPauseOnDiplomacy ? 'btn-active' : ''}" data-action="toggle-setting" data-key="autoPauseOnDiplomacy">AUTO-PAUSE HAILS: ${state.settings.autoPauseOnDiplomacy ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm ${state.settings.showVelocityVectors ? 'btn-active' : ''}" data-action="toggle-setting" data-key="showVelocityVectors">DRIFT VECTORS: ${state.settings.showVelocityVectors ? 'ON' : 'OFF'}</button>
+            <button class="btn btn-sm ${state.settings.showSensorRings !== false ? 'btn-active' : ''}" data-action="toggle-setting" data-key="showSensorRings">SENSOR RINGS: ${state.settings.showSensorRings !== false ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm ${soundEngine.isAmbientEnabled() ? 'btn-active' : ''}" data-action="toggle-ambient">DEEP-SPACE DRONE: ${soundEngine.isAmbientEnabled() ? 'ON' : 'OFF'}</button>
             <button class="btn btn-sm btn-primary" data-action="open-saves">SAVE / LOAD MENU</button>
             <button class="btn btn-sm btn-amber" data-action="open-help">FIELD MANUAL</button>
@@ -1066,41 +1285,49 @@ export function renderHelpOverlay(): string {
     </div>`;
   }).join('');
 
-  const warheadRows = (['standard', 'emp', 'cluster', 'nuclear'] as WarheadType[])
-    .map((id) => {
-      const w = WARHEADS[id];
-      return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
-        <div class="row-between mono" style="font-size:12px;">
-          <strong style="color:${w.color}">${w.short} — ${w.name}</strong>
-          <span class="text-amber">${w.costCredits} Cr • DMG ${w.damage} • HP ${w.hp}</span>
-        </div>
-        <div class="text-dim" style="font-size:12px;margin-top:2px;">${w.description}</div>
-      </div>`;
-    })
-    .join('');
+  const chassisRows = CHASSIS_LIST.map((id) => {
+    const c = MISSILE_CHASSIS[id];
+    const rangeLabel = c.maxRange === 0 ? 'Unlimited' : `${c.maxRange}u`;
+    return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+      <div class="row-between mono" style="font-size:12px;">
+        <strong class="text-cyan">${c.short} — ${c.name}</strong>
+        <span class="text-amber">+${c.extraCredits} Cr • Range ${rangeLabel} • +${c.bonusHp} HP${c.cloaked ? ' • STEALTH' : ''}</span>
+      </div>
+      <div class="text-dim" style="font-size:12px;margin-top:2px;">${c.description}</div>
+    </div>`;
+  }).join('');
 
-  const shipRows = (['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[])
-    .map((id) => {
-      const s = SHIPS[id];
-      return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
-        <div class="row-between mono" style="font-size:12px;">
-          <strong class="text-cyan">${s.short} — ${s.name}</strong>
-          <span class="text-amber">${s.costCredits} Cr • ATK ${s.attack} • SPD ${s.speed}</span>
-        </div>
-        <div class="text-dim" style="font-size:12px;margin-top:2px;">${s.description}</div>
-      </div>`;
-    })
-    .join('');
+  const warheadRows = WARHEAD_LIST.map((id) => {
+    const w = WARHEADS[id];
+    return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+      <div class="row-between mono" style="font-size:12px;">
+        <strong style="color:${w.color}">${w.short} — ${w.name}</strong>
+        <span class="text-amber">${w.costCredits} Cr • DMG ${w.damage} • HP ${w.hp}</span>
+      </div>
+      <div class="text-dim" style="font-size:12px;margin-top:2px;">${w.description}</div>
+    </div>`;
+  }).join('');
 
-  const advisorRows = (Object.keys(ADVISORS) as AdvisorId[])
-    .map((id) => {
-      const a = ADVISORS[id];
+  const shipRows = SHIP_CLASS_LIST.map((id) => {
+    const s = SHIPS[id];
+    return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
+      <div class="row-between mono" style="font-size:12px;">
+        <strong class="text-cyan">${s.short} — ${s.name}</strong>
+        <span class="text-amber">${s.costCredits} Cr • ATK ${s.attack} • HP ${s.hp} • SPD ${s.speed}${s.cargoCapacity ? ` • ${s.cargoCapacity}u ORE` : ''}</span>
+      </div>
+      <div class="text-dim" style="font-size:12px;margin-top:2px;">${s.description}</div>
+    </div>`;
+  }).join('');
+
+  const agentRoleRows = (Object.keys(AGENT_ROLES) as AgentRole[])
+    .map((role) => {
+      const a = AGENT_ROLES[role];
       return `<div class="inset-box" style="padding:7px 9px;border-radius:3px;">
         <div class="row-between mono" style="font-size:12px;">
-          <strong style="color:${a.color}">${a.name} (${a.role})</strong>
-          <span class="text-amber">${a.hireCost} Cr • -${a.upkeepPerDay} Cr/d</span>
+          <strong style="color:${a.color}">${a.short} — ${a.label}</strong>
+          <span class="tag">PHYSICAL AGENT</span>
         </div>
-        <div class="text-dim" style="font-size:12px;margin-top:2px;">${a.bonusText}</div>
+        <div class="text-dim" style="font-size:12px;margin-top:2px;">${a.effectText}</div>
       </div>`;
     })
     .join('');
@@ -1132,20 +1359,20 @@ export function renderHelpOverlay(): string {
   return `
     <div class="overlay-screen" style="z-index:46;">
       <div class="overlay-header">
-        <span class="overlay-title">TETRACORP COMMAND MANUAL</span>
+        <span class="overlay-title">TETRACORP COMMAND MANUAL (FULL EDITION)</span>
         <button class="btn btn-sm" data-action="close-help">✕ CLOSE</button>
       </div>
       <div class="overlay-body">
 
         <div class="panel-section steel-panel">
           <div class="section-header">
-            <span class="section-title">1. Mission &amp; Victory Conditions</span>
-            <span class="tag tag-amber">TIME: 2s = 1 DAY (AT 1×)</span>
+            <span class="section-title">1. Mission, Classic Pacing &amp; Victory Conditions</span>
+            <span class="tag tag-amber">4s = 1 DAY (1×) • UP TO 16×</span>
           </div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
-            You are TetraCorp's Sector Governor in a contested belt of drifting asteroids. Win the campaign via either charter milestone:
+            You are TetraCorp's Sector Governor in a vast, living belt of 20–54 drifting asteroids contested by 6 alien powers. <strong>1× speed runs at classic 1996 deliberate pace (4s = 1 game day)</strong> so you can oversee a sprawling empire comfortably, while <strong>2× / 4× / 8× / 16×</strong> fast-forward compresses long builds and voyages.
             <ul style="margin:6px 0 0 18px;padding:0;display:flex;flex-direction:column;gap:4px;">
-              <li><strong class="text-green">Corporate Quota Victory:</strong> Reach the sector charter target (<strong>Cumulative Ore Sales + Current Credits</strong> — shown in the TRADE terminal).</li>
+              <li><strong class="text-green">Corporate Quota Victory:</strong> Reach the sector charter target (<strong>Cumulative Ore Sales + Current Credits</strong> — shown in TRADE).</li>
               <li><strong class="text-cyan">Sector Hegemony Victory:</strong> Every surviving alien faction is either <strong>Eliminated</strong> or bound to you in a <strong>Full Sector Alliance</strong>.</li>
               <li><strong class="text-red">Defeat:</strong> All of your colonies are destroyed/captured with no Colony Transports in flight.</li>
             </ul>
@@ -1153,21 +1380,24 @@ export function renderHelpOverlay(): string {
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">2. Colony Economy, Power, Food &amp; Repairs</span></div>
+          <div class="section-header"><span class="section-title">2. Colony Governance, Taxes, Crime, Plagues &amp; Hazards</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Power (MW):</strong> Command Hubs, Solar Collectors (+22 MW), and Fusion Reactors (+75 MW) supply power. If consumption exceeds production (red MW), the colony enters <strong>brownout</strong>—mining, repairs, shipyards, and silos slow down dramatically and Aegis Shields stop recharging.</li>
-              <li><strong>Food &amp; Population:</strong> Habitat Domes raise maximum population; Hydroponics Bays provide food. While <code>Food ≥ Population</code>, colonists grow daily and generate <strong>tax credits</strong> (scaled by Morale). If Food falls short, colonists starve and Morale drops.</li>
-              <li><strong>Upkeep &amp; Net Income:</strong> Every completed building and hired Advisor deducts daily credits. Trade Pacts (+6 Cr/d) and Alliances (+10 Cr/d) add passive daily revenue.</li>
-              <li><strong>Automated Repair Facility (REP):</strong> Just like the 1996 classic, damaged structures are restored automatically over time by building a <strong>Repair Facility</strong> on that colony (stacking multiple bays or hiring the Chief Engineer speeds up repairs). Tap any building to toggle <strong>Power Off</strong> during brownouts or <strong>Demolish</strong> (40% credit salvage).</li>
+              <li><strong>Power (MW) &amp; Antimatter:</strong> Command Hubs, Solar Collectors (+22 MW), Fusion Reactors (+75 MW), and late-game <strong>Antimatter Plants (+180 MW)</strong> power your colony. Brownouts stall extraction, shipyards, silos, and shield recharge.</li>
+              <li><strong>Tax Rates (0–20%) &amp; Crime:</strong> Adjust each colony's tax rate in Colony View. Higher taxes generate more daily Credits, but taxes above 10% (or low morale) increase <strong>Crime</strong>. High crime siphons tax revenue and triggers riots—build a <strong>Security Center</strong> to suppress crime and thwart enemy spies.</li>
+              <li><strong>Bio-Plagues &amp; Medical Centers:</strong> Colony outbreaks (or enemy <em>Bio-Plague Pods</em>) kill colonists and cripple morale. Build a <strong>Medical Center</strong> to boost growth, morale, and cure plagues 3× faster.</li>
+              <li><strong>Dynamic Sector Hazards:</strong> Watch for belt-wide <strong>Solar Flares</strong> (cut sensor range &amp; drain shields), <strong>Meteor Showers</strong> (surface damage unless shielded/flak-defended), <strong>Colony Outbreaks</strong>, and lucky <strong>Mineral Vein Strikes</strong>.</li>
+              <li><strong>Automated Repair Facility (REP):</strong> Damaged buildings repair automatically when a Repair Facility is present (multiple bays or a stationed Engineer speed it up).</li>
             </ul>
           </div>
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">3. Geology, Ore Veins &amp; Minerals</span></div>
+          <div class="section-header"><span class="section-title">3. 8 Minerals, Local Ore Vaults &amp; Automated Cargo Shuttles</span></div>
           <div class="text-dim" style="line-height:1.45;font-size:13px;">
-            Every asteroid has a rock composition (<em>Metallic, Silicate, Carbon-Ice, Volcanic, or Crystalline</em>) determining its ore richness and total underground reserves. Send a <strong>Scout Probe</strong> to scan unclaimed rocks before colonizing. On the isometric surface, <strong>glowing crystal tiles</strong> mark exposed mineral veins (shown as <code>(2v)</code> in the Minerals panel): placing an <strong>Auto Ore Mine</strong> directly on a vein gives <strong>2.15× extraction</strong> for that ore! <strong>Ore Refineries</strong> boost all mines on the asteroid by +45% each (up to 2×).
+            Every colony stores mined minerals in its <strong>local Ore Vault</strong> (140u base + 240u per <strong>Ore Storage Silo</strong>) and spends local ores when constructing structures, ships, and warheads on that rock! Place <strong>Auto Ore Mines</strong> or late-game <strong>Deep-Core Drills</strong> (2.2×) directly on exposed mineral veins for massive yields.
+            <br/><br/>
+            <strong>Automated Logistics &amp; Manual Shuttles:</strong> Set mining outposts to <strong>EXPORTER</strong> and industrial/hub rocks to <strong>DEPOT</strong>. Stationed <strong>Cargo Freighters</strong> (80u each) automatically haul surplus ores from Exporters to Depots and fly empty return legs—or tap <strong>SEND CARGO</strong> to manually dispatch any exact ore manifest!
           </div>
           <div style="overflow-x:auto;margin-top:4px;">
             <table class="market-table">
@@ -1178,50 +1408,52 @@ export function renderHelpOverlay(): string {
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">4. TetraCorp Freighter, Sci-Tek Blueprints &amp; Advisors</span></div>
+          <div class="section-header"><span class="section-title">4. TetraCorp Freighter, Direct Alien Trade &amp; Physical Agents</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Ore Freighter Schedule:</strong> A scheduled TetraCorp Ore Freighter arrives every <strong>120 game days (240s at 1× / 30s at 8×)</strong> and stays docked for <strong>24 days (48s)</strong>. First arrival is ~48 days into a campaign. Market prices shift (<code>▲</code>/<code>▼</code>) each time the freighter departs—hold high-value ores for peak prices, or summon an <strong>Express Freighter (250 Cr)</strong> in a cash crunch.</li>
-              <li><strong>Price &amp; Speed Boosts:</strong> Each <strong>TetraCorp Relay</strong> speeds up convoys by +15% and raises ore sell prices by +8%. Trade Pacts and Alliances add +6% each.</li>
-              <li><strong>Sci-Tek Blueprints (Available Anytime):</strong> Unlike ore sales, advanced blueprints can be licensed from Sci-Tek HQ <strong>at any time</strong>—no docked freighter required. Once licensed, they unlock across all your colonies permanently.</li>
+              <li><strong>TetraCorp Freighter Schedule:</strong> Arrives every <strong>120 game days (480s at 1× / 30s at 16×)</strong> and stays docked for <strong>24 days (96s)</strong>. Market prices shift on departure; each <strong>TetraCorp Relay</strong> adds +8% ore price and speeds convoys by +15%.</li>
+              <li><strong>Direct Alien Trade (DIPLO → TRADE ORES / TECH):</strong> Sell or buy ores directly with any non-hostile alien race—even between TetraCorp visits! Aliens pay <strong>+25% bonus</strong> for their preferred ore, and Trade Pacts/Alliances let you purchase their licensed Sci-Tek blueprints at a discount.</li>
+              <li><strong>Physical Agents:</strong> Recruit skilled specialists (1★–5★) in TRADE and transfer them by courier between colonies. Colony bonuses apply specifically to the rock where an agent is stationed; <strong>Covert Agents (SPY)</strong> can infiltrate alien colonies undercover for live intel &amp; boosted sabotage—at real risk of capture &amp; ransom!</li>
             </ul>
           </div>
-          <div class="section-header" style="margin-top:4px;"><span class="section-title">Sector Advisors</span></div>
-          <div class="col">${advisorRows}</div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Physical Agent Specialties</span></div>
+          <div class="col">${agentRoleRows}</div>
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">5. Colony Structures Reference</span></div>
+          <div class="section-header"><span class="section-title">5. Colony Structures Reference (${BUILDING_ORDER.length} Structures)</span></div>
           <div class="col">${buildingRows}</div>
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">6. Live Surface Combat, Missiles, Orbital Ships &amp; Engines</span></div>
+          <div class="section-header"><span class="section-title">6. Sensors, Stealth, Modular Missiles, 8 Ships &amp; Marine Capture</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Stationed Orbital Ships &amp; Live Surface Battles:</strong> Ships stationed at a colony hold visible high orbit above its Colony Surface. When dispatched elsewhere they break orbit and fly off; when battle erupts, defenders smoothly descend to combat altitude to engage raiders live! Tap <strong>⚔ WATCH BATTLE</strong> to watch dogfights, send reinforcements mid-fight, or tap <strong>RETREAT</strong> to withdraw attackers.</li>
-              <li><strong>Surface-View Missile Defense &amp; Saturation Waves:</strong> Missiles fly all the way to the target asteroid and visibly plunge downward onto its Colony Surface, where operational <strong>Point-Defense Lasers</strong> fire upward to shoot them down mid-air. <strong>Aegis Shields</strong> absorb any warheads that leak through. Use the <strong>Missile Salvo Composer</strong> to launch multi-missile waves simultaneously to overwhelm enemy point-defense lasers, or open with an <strong>EMP</strong> to knock shields &amp; lasers offline!</li>
-              <li><strong>Custom Fleet Composer &amp; Mid-Flight Redirect:</strong> Whenever you reinforce or raid, pick exact counts of Scouts, Transports, Interceptors, and Frigates. Tap any friendly fleet in transit on the Sector Map (or click <strong>REDIRECT</strong> in the FLEET tab) to inspect its ETA and reroute it to a new destination mid-flight!</li>
-              <li><strong>Capturing vs Destroying Colonies:</strong> Winning an orbital fleet raid breaks colony defenses and <strong>captures the enemy asteroid intact</strong>. Destroying an enemy's Command Hub via missiles or kinetic collisions wipes out the colony completely.</li>
-              <li><strong>Mass-Driver Asteroid Engines:</strong> License Mass-Driver Thrusters and build an Engine to steer your entire asteroid across the Sector Map—or <strong>ram an asteroid at high velocity into a rival colony</strong> for massive kinetic shockwave damage!</li>
+              <li><strong>Sensor Fog-of-War &amp; Cloaking:</strong> Enemy fleets and missiles are only visible inside your cyan <strong>Sensor Coverage Rings</strong> (expanded by <strong>Deep-Space Sensor Arrays</strong>). Fleets launched from a colony with a <strong>Cloaking Field</strong> (or Stealth Chassis missiles) cut enemy detection radius by 65%!</li>
+              <li><strong>Deep-Space Fleet Skirmishes:</strong> Hostile fleets passing close in open space engage each other live mid-transit with laser fire—allowing you to intercept raids before they reach your colonies!</li>
+              <li><strong>Surface Battles &amp; Marine Barracks Capture:</strong> Winning an orbital raid captures unfortified colonies intact. If an enemy colony operates a <strong>Marine Barracks</strong>, you MUST include at least one surviving <strong>Marine Assault Pod</strong> to capture it intact (otherwise the orbital bombardment razes the colony).</li>
+              <li><strong>Surface Missile Defense &amp; Modular Chassis:</strong> Missiles plunge onto the Colony Surface where <strong>Point-Defense Lasers</strong> and <strong>Flak Batteries</strong> (engages 2 missiles per volley!) intercept them live. Choose a <strong>Missile Chassis</strong> (Standard / Heavy Long-Range / Stealth) and combine any of the <strong>7 Warheads</strong> into saturation waves!</li>
+              <li><strong>Mass-Driver Engines:</strong> Install a Mass-Driver Engine to steer entire asteroids—or ram rivals for devastating kinetic impact!</li>
             </ul>
           </div>
-          <div class="section-header" style="margin-top:4px;"><span class="section-title">Starship Classes (Orbital Shipyard)</span></div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Starship Classes (8 Hulls)</span></div>
           <div class="col">${shipRows}</div>
-          <div class="section-header" style="margin-top:4px;"><span class="section-title">Missile Warheads (Missile Silo)</span></div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Modular Missile Chassis (3 Boosters)</span></div>
+          <div class="col">${chassisRows}</div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Missile Warheads (7 Payloads)</span></div>
           <div class="col">${warheadRows}</div>
         </div>
 
         <div class="panel-section steel-panel">
-          <div class="section-header"><span class="section-title">7. Alien Factions, Diplomacy &amp; Espionage</span></div>
+          <div class="section-header"><span class="section-title">7. 6 Alien Powers, AI-vs-AI Wars &amp; Espionage</span></div>
           <div class="text-dim" style="line-height:1.5;font-size:13px;">
             <ul style="margin:0 0 0 18px;padding:0;display:flex;flex-direction:column;gap:5px;">
-              <li><strong>Diplomatic Envoys &amp; Deliberation:</strong> Tapping any diplomatic action opens a <strong>Proposal Confirmation</strong> screen detailing real council decision factors (relations, species doctrine, military deterrence ratio, border proximity, prior treaties, war exhaustion) and estimated acceptance odds. Dispatched envoys take <strong>10–18 game days (20–36s at 1×)</strong> to deliberate before replying in your <strong>Subspace Comms Inbox</strong>.</li>
-              <li><strong>Treaty Progression &amp; Cooldowns:</strong> Trade Pacts build trust toward Non-Aggression Pacts, which unlock Full Sector Alliances. Active treaties cannot be spammed, Diplomatic Aid has a 25-day cooldown, rejected proposals incur a council recess, and escrowed Peace reparations are <strong>100% refunded</strong> if rejected.</li>
-              <li><strong>Espionage &amp; Counter-Intel:</strong> Anyone can run <em>Deep Telemetry Tap (Recon)</em>; offensive covert ops require a <strong>Subspace Intel Array</strong>. Building an Intel Array on your own colonies also helps thwart enemy Vexari saboteurs.</li>
+              <li><strong>Living 6-Faction Politics:</strong> All 6 alien empires maintain independent relations, treaties, and active wars <em>with each other</em>—watch their war/pact badges in DIPLO and exploit rival conflicts!</li>
+              <li><strong>Diplomatic Envoys &amp; Deliberation:</strong> Proposals show council decision factors and acceptance odds before dispatching an envoy who deliberates over several game days before replying in your Inbox.</li>
+              <li><strong>Espionage &amp; Undercover Spies:</strong> Station an undercover Covert Agent on an enemy asteroid (or build a Subspace Intel Array) to execute sabotage, credit siphons, blueprint theft, and mutinies.</li>
             </ul>
           </div>
-          <div class="section-header" style="margin-top:4px;"><span class="section-title">Rival Alien Powers</span></div>
+          <div class="section-header" style="margin-top:4px;"><span class="section-title">Rival Alien Powers (6 Species)</span></div>
           <div class="col">${factionRows}</div>
           <div class="section-header" style="margin-top:4px;"><span class="section-title">Covert Espionage Operations</span></div>
           <div class="col">${spyRows}</div>
@@ -1230,9 +1462,9 @@ export function renderHelpOverlay(): string {
         <div class="panel-section steel-panel">
           <div class="section-header"><span class="section-title">8. Controls, Auto-Pause &amp; Saving</span></div>
           <div class="text-dim mono" style="line-height:1.55;font-size:12px;">
-            <strong>iPhone / Touch:</strong> Single-finger drag to pan • Two-finger pinch to zoom (or + / − / FIT) • Tap asteroid to inspect Minerals &amp; Orders • In Colony View, scroll the build strip &amp; tap any tile to construct, or tap <strong>ORES</strong> to check mineral veins.<br/><br/>
-            <strong>Desktop Hotkeys:</strong> <code>Space</code> Pause • <code>1 / 2 / 3 / 4</code> Speed (1×/2×/4×/8×) • <code>M</code> Sector Map • <code>C</code> Colony Surface • <code>WASD</code>/Arrows Pan • <code>F5</code> Quick-Save • <code>F9</code> Quick-Load • <code>Esc</code> Cancel Mode.<br/><br/>
-            <strong>Saving &amp; Cross-Device Transfer:</strong> The game autosaves every 120 days plus supports 5 manual browser slots. Open <strong>SAVE → EXPORT .JSON</strong> to save a portable file to iCloud Drive/Files and <strong>IMPORT .JSON</strong> on any other device.
+            <strong>iPhone / Touch:</strong> Single-finger drag to pan • Two-finger pinch to zoom (or + / − / FIT) • Tap asteroid or in-transit fleet to inspect/redirect • In Colony View, tap <strong>ORES</strong> to inspect local stock &amp; mineral veins.<br/><br/>
+            <strong>Desktop Hotkeys:</strong> <code>Space</code> Pause • <code>1 / 2 / 3 / 4 / 5</code> Speed (1×/2×/4×/8×/16×) • <code>M</code> Sector Map • <code>C</code> Colony Surface • <code>WASD</code>/Arrows Pan • <code>F5</code> Quick-Save • <code>F9</code> Quick-Load • <code>Esc</code> Cancel.<br/><br/>
+            <strong>Saving &amp; Cross-Device Transfer:</strong> Autosaves every 120 days plus 5 manual slots and portable <code>.json</code> export/import (automatically migrates v1 saves!).
           </div>
         </div>
 
@@ -1560,7 +1792,14 @@ export interface FleetComposerDraft {
 export interface MissileSalvoDraft {
   fromAsteroidId: string;
   targetAsteroidId: string | null;
+  chassis: MissileChassis;
   warheads: Record<WarheadType, number>;
+}
+
+export interface CargoComposerDraft {
+  fromAsteroidId: string;
+  targetAsteroidId: string | null;
+  cargo: OreBag;
 }
 
 export function renderFleetInspector(state: GameState, fleet: FleetInFlight): string {
@@ -1568,11 +1807,10 @@ export function renderFleetInspector(state: GameState, fleet: FleetInFlight): st
   const f = state.factions[fleet.owner];
   const dist = target ? Math.max(0, Math.hypot(target.x - fleet.x, target.y - fleet.y) - target.radius) : 0;
   const etaSec = fleet.speed > 0 ? Math.ceil(dist / fleet.speed) : 0;
-  const totalShips =
-    fleet.ships.scout + fleet.ships.colony_ship + fleet.ships.interceptor + fleet.ships.frigate;
+  const totalShips = totalShipsInBag(fleet.ships);
 
-  const shipLines = (['frigate', 'interceptor', 'colony_ship', 'scout'] as ShipClass[])
-    .filter((cls) => fleet.ships[cls] > 0)
+  const shipLines = SHIP_CLASS_LIST
+    .filter((cls) => (fleet.ships[cls] ?? 0) > 0)
     .map(
       (cls) => `<div class="kv-cell steel-panel">
         <span class="kv-k">${SHIPS[cls].name.toUpperCase()}</span>
@@ -1581,12 +1819,23 @@ export function renderFleetInspector(state: GameState, fleet: FleetInFlight): st
     )
     .join('');
 
+  const cargoLines = fleet.cargo
+    ? ORE_LIST.filter((o) => (fleet.cargo?.[o] ?? 0) > 0)
+        .map(
+          (o) => `<div class="kv-cell steel-panel">
+            <span class="kv-k" style="color:${ORES[o].color}">${ORES[o].short} CARGO</span>
+            <span class="kv-v text-amber">${Math.round(fleet.cargo![o]!)}u</span>
+          </div>`
+        )
+        .join('')
+    : '';
+
   return `
     <div class="panel-section inset-box" style="border-color:var(--amber);">
       <div class="section-header">
         <div>
           <span class="section-title text-amber">IN-TRANSIT FLEET (${totalShips})</span>
-          <div class="text-dim mono" style="font-size:11px;color:${f.color}">${escapeHtml(f.name)} • SPD ${fleet.speed} u/s</div>
+          <div class="text-dim mono" style="font-size:11px;color:${f.color}">${escapeHtml(f.name)} • SPD ${fleet.speed} u/s${fleet.cloaked ? ' • CLOAKED' : ''}</div>
         </div>
         <span class="tag tag-amber">${fleet.mission.toUpperCase()}</span>
       </div>
@@ -1594,6 +1843,7 @@ export function renderFleetInspector(state: GameState, fleet: FleetInFlight): st
         <div class="kv-cell steel-panel"><span class="kv-k">DESTINATION</span><span class="kv-v">${escapeHtml(target?.name ?? 'Unknown')}</span></div>
         <div class="kv-cell steel-panel"><span class="kv-k">ETA (AT 1×)</span><span class="kv-v text-cyan">~${etaSec}s</span></div>
         ${shipLines}
+        ${cargoLines}
       </div>
       ${
         fleet.owner === 'player'
@@ -1612,12 +1862,21 @@ export function renderFleetComposerModal(state: GameState, draft: FleetComposerD
   const origin = playerColonies.find((c) => c.id === draft.fromAsteroidId) ?? playerColonies[0];
   if (!origin) return '';
 
-  const shipClasses: ShipClass[] = ['frigate', 'interceptor', 'colony_ship', 'scout'];
+  const shipClasses: ShipClass[] = [
+    'cruiser',
+    'frigate',
+    'bomber',
+    'interceptor',
+    'assault_pod',
+    'colony_ship',
+    'freighter',
+    'scout',
+  ];
   let totalSelected = 0;
   let minSpeed = 999;
   let totalAtk = 0;
   for (const cls of shipClasses) {
-    const qty = Math.min(origin.stationedShips[cls], Math.max(0, draft.ships[cls] ?? 0));
+    const qty = Math.min(origin.stationedShips[cls] ?? 0, Math.max(0, draft.ships[cls] ?? 0));
     totalSelected += qty;
     if (qty > 0) {
       minSpeed = Math.min(minSpeed, SHIPS[cls].speed);
@@ -1626,9 +1885,7 @@ export function renderFleetComposerModal(state: GameState, draft: FleetComposerD
   }
 
   const validOrigins = playerColonies.filter(
-    (c) =>
-      c.id !== draft.targetAsteroidId &&
-      c.stationedShips.scout + c.stationedShips.colony_ship + c.stationedShips.interceptor + c.stationedShips.frigate > 0
+    (c) => c.id !== draft.targetAsteroidId && totalShipsInBag(c.stationedShips) > 0
   );
 
   const validTargets = state.asteroids.filter((a) => {
@@ -1643,6 +1900,12 @@ export function renderFleetComposerModal(state: GameState, draft: FleetComposerD
     ? state.asteroids.find((a) => a.id === draft.targetAsteroidId) ?? null
     : null;
 
+  const targetHasBarracks =
+    draft.mission === 'attack' &&
+    selectedTarget &&
+    selectedTarget.buildings.some((b) => b.type === 'troop_barracks' && b.buildProgress >= 1 && b.enabled);
+  const selectedPods = Math.min(origin.stationedShips.assault_pod ?? 0, Math.max(0, draft.ships.assault_pod ?? 0));
+
   const missionTitle =
     draft.mission === 'reinforce'
       ? 'COMPOSE REINFORCEMENT FLEET'
@@ -1652,15 +1915,24 @@ export function renderFleetComposerModal(state: GameState, draft: FleetComposerD
           ? 'COMPOSE COLONIZATION FLEET'
           : 'COMPOSE SCOUT WING';
 
-  const rowsHtml = shipClasses
+  const visibleClasses = shipClasses.filter(
+    (cls) =>
+      (origin.stationedShips[cls] ?? 0) > 0 ||
+      cls === 'interceptor' ||
+      cls === 'frigate' ||
+      cls === 'scout' ||
+      cls === 'colony_ship'
+  );
+
+  const rowsHtml = visibleClasses
     .map((cls) => {
-      const avail = origin.stationedShips[cls];
+      const avail = origin.stationedShips[cls] ?? 0;
       const cur = Math.min(avail, Math.max(0, draft.ships[cls] ?? 0));
       const sd = SHIPS[cls];
       return `<div class="stepper-row inset-box">
         <div style="flex:1;min-width:0;">
           <div class="mono" style="font-size:12px;font-weight:700;">${sd.name} <span class="text-dim">(Avail: ${avail})</span></div>
-          <div class="text-dim mono" style="font-size:10.5px;">ATK ${sd.attack} • HP ${sd.hp} • SPD ${sd.speed}</div>
+          <div class="text-dim mono" style="font-size:10.5px;">ATK ${sd.attack} • HP ${sd.hp} • SPD ${sd.speed}${sd.canCapture ? ' • MARINES' : ''}</div>
         </div>
         <div class="row" style="gap:4px;flex-wrap:nowrap;">
           <button class="btn btn-sm stepper-btn" data-action="fleet-draft-step" data-ship="${cls}" data-delta="-1" ${cur <= 0 ? 'disabled' : ''}>−</button>
@@ -1674,7 +1946,7 @@ export function renderFleetComposerModal(state: GameState, draft: FleetComposerD
 
   return `
     <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
-      <div class="title-card steel-panel" style="max-width:480px;max-height:88dvh;overflow-y:auto;">
+      <div class="title-card steel-panel" style="max-width:490px;max-height:88dvh;overflow-y:auto;">
         <div class="section-header">
           <span class="section-title" style="font-size:14px;">${missionTitle}</span>
           <span class="tag tag-amber">${draft.mission.toUpperCase()}</span>
@@ -1707,6 +1979,12 @@ export function renderFleetComposerModal(state: GameState, draft: FleetComposerD
             </select>
           </div>
         </div>
+
+        ${
+          targetHasBarracks && selectedPods === 0
+            ? `<div class="tag tag-amber" style="padding:5px 8px;white-space:normal;">⚠ TARGET HAS MARINE BARRACKS — Include Marine Assault Pods to capture intact (otherwise victory razes the colony)!</div>`
+            : ''
+        }
 
         <div class="col" style="gap:6px;">
           <div class="row-between mono" style="font-size:11px;">
@@ -1742,36 +2020,55 @@ export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDra
   const armedColonies = getFactionColonies(state, 'player').filter(
     (c) =>
       c.buildings.some((b) => b.type === 'missile_silo' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0) &&
-      c.missiles.standard + c.missiles.emp + c.missiles.cluster + c.missiles.nuclear > 0
+      totalMissilesInBag(c.missiles) > 0
   );
   const origin = armedColonies.find((c) => c.id === draft.fromAsteroidId) ?? armedColonies[0];
   if (!origin) return '';
 
-  const warheads: WarheadType[] = ['emp', 'standard', 'cluster', 'nuclear'];
+  const bps = state.factions.player.blueprints;
+  const chDef = MISSILE_CHASSIS[draft.chassis ?? 'standard'];
+
+  const warheads: WarheadType[] = ['emp', 'standard', 'bio_plague', 'subverter', 'cluster', 'seismic', 'nuclear'];
   let totalSelected = 0;
   let totalHp = 0;
   let totalDmg = 0;
   for (const w of warheads) {
-    const qty = Math.min(origin.missiles[w], Math.max(0, draft.warheads[w] ?? 0));
+    const qty = Math.min(origin.missiles[w] ?? 0, Math.max(0, draft.warheads[w] ?? 0));
     totalSelected += qty;
-    totalHp += WARHEADS[w].hp * qty;
+    totalHp += (WARHEADS[w].hp + chDef.bonusHp) * qty;
     totalDmg += WARHEADS[w].damage * qty;
   }
 
+  const chassisCost = chDef.extraCredits * totalSelected;
   const validTargets = state.asteroids.filter((a) => a.id !== origin.id && a.owner !== 'player');
   const selectedTarget = draft.targetAsteroidId
     ? state.asteroids.find((a) => a.id === draft.targetAsteroidId) ?? null
     : null;
+  const targetDist = selectedTarget ? Math.round(Math.hypot(selectedTarget.x - origin.x, selectedTarget.y - origin.y)) : 0;
+  const outOfRange = selectedTarget !== null && chDef.maxRange > 0 && targetDist > chDef.maxRange;
 
-  const rowsHtml = warheads
+  const chassisButtons = CHASSIS_LIST.map((cid) => {
+    const cd = MISSILE_CHASSIS[cid];
+    const locked = cd.requiresBlueprint && !bps.includes(cd.requiresBlueprint);
+    const active = draft.chassis === cid;
+    return `<button class="btn btn-sm ${active ? 'btn-active' : ''}" data-action="missile-draft-chassis" data-chassis="${cid}" ${locked ? 'disabled' : ''} title="${cd.description}">
+      ${cd.short}${cd.extraCredits > 0 ? ` (+${cd.extraCredits}Cr)` : ''}
+    </button>`;
+  }).join('');
+
+  const visibleWarheads = warheads.filter(
+    (w) => (origin.missiles[w] ?? 0) > 0 || w === 'standard' || w === 'emp' || w === 'cluster' || w === 'nuclear'
+  );
+
+  const rowsHtml = visibleWarheads
     .map((w) => {
-      const avail = origin.missiles[w];
+      const avail = origin.missiles[w] ?? 0;
       const cur = Math.min(avail, Math.max(0, draft.warheads[w] ?? 0));
       const wd = WARHEADS[w];
       return `<div class="stepper-row inset-box">
         <div style="flex:1;min-width:0;">
           <div class="mono" style="font-size:12px;font-weight:700;color:${wd.color};">${wd.name} <span class="text-dim">(Stock: ${avail})</span></div>
-          <div class="text-dim mono" style="font-size:10.5px;">DMG ${wd.damage} • ARMOR ${wd.hp} HP${wd.empSeconds > 0 ? ` • EMP ${wd.empSeconds}s` : ''}</div>
+          <div class="text-dim mono" style="font-size:10.5px;">DMG ${wd.damage} • ARMOR ${wd.hp + chDef.bonusHp} HP${wd.empSeconds > 0 ? ` • EMP ${wd.empSeconds}s` : ''}${wd.plagueSeconds ? ' • PLAGUE' : ''}${wd.unrestSpike ? ' • SUBVERT' : ''}${wd.veinDamage ? ' • QUAKE' : ''}</div>
         </div>
         <div class="row" style="gap:4px;flex-wrap:nowrap;">
           <button class="btn btn-sm stepper-btn" data-action="missile-draft-step" data-warhead="${w}" data-delta="-1" ${cur <= 0 ? 'disabled' : ''}>−</button>
@@ -1785,14 +2082,19 @@ export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDra
 
   return `
     <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
-      <div class="title-card steel-panel" style="max-width:480px;max-height:88dvh;overflow-y:auto;">
+      <div class="title-card steel-panel" style="max-width:500px;max-height:88dvh;overflow-y:auto;">
         <div class="section-header">
-          <span class="section-title text-red" style="font-size:14px;">COMPOSE MISSILE WAVE SALVO</span>
-          <span class="tag tag-war">SATURATION STRIKE</span>
+          <span class="section-title text-red" style="font-size:14px;">MODULAR MISSILE SALVO COMPOSER</span>
+          <span class="tag tag-war">${chDef.short} CHASSIS</span>
         </div>
 
-        <div class="text-dim" style="font-size:12px;line-height:1.35;">
-          Launch multiple warheads together as a single coordinated wave to overwhelm surface Point-Defense Lasers.
+        <div class="col" style="gap:5px;">
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">BOOSTER CHASSIS:</span>
+            <span class="text-cyan">${chDef.maxRange === 0 ? 'UNLIMITED RANGE' : `MAX ${chDef.maxRange}u`}${chDef.cloaked ? ' • CLOAKED' : ''}</span>
+          </div>
+          <div class="row" style="gap:5px;">${chassisButtons}</div>
+          <div class="text-dim" style="font-size:11px;">${chDef.description}</div>
         </div>
 
         <div class="col" style="gap:6px;">
@@ -1814,14 +2116,20 @@ export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDra
             <select id="missile-draft-target" class="btn btn-sm" style="flex:1;max-width:250px;">
               <option value="">-- Pick on Sector Map --</option>
               ${validTargets
-                .map(
-                  (a) =>
-                    `<option value="${a.id}" ${selectedTarget?.id === a.id ? 'selected' : ''}>${escapeHtml(a.name)}${a.owner ? ` (${escapeHtml(state.factions[a.owner].name)})` : ' (Unclaimed)'}</option>`
-                )
+                .map((a) => {
+                  const d = Math.round(Math.hypot(a.x - origin.x, a.y - origin.y));
+                  return `<option value="${a.id}" ${selectedTarget?.id === a.id ? 'selected' : ''}>${escapeHtml(a.name)} (${d}u)${a.owner ? ` • ${escapeHtml(state.factions[a.owner].name)}` : ''}</option>`;
+                })
                 .join('')}
             </select>
           </div>
         </div>
+
+        ${
+          outOfRange
+            ? `<div class="tag tag-war" style="padding:5px 8px;white-space:normal;">OUT OF RANGE (${targetDist}u &gt; ${chDef.maxRange}u)! Switch to Heavy Long-Range Chassis (H-LR).</div>`
+            : ''
+        }
 
         <div class="col" style="gap:6px;">
           <div class="row-between mono" style="font-size:11px;">
@@ -1835,7 +2143,7 @@ export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDra
         </div>
 
         <div class="kv-grid">
-          <div class="kv-cell inset-box"><span class="kv-k">WAVE SIZE</span><span class="kv-v text-red">${totalSelected} MISSILE${totalSelected === 1 ? '' : 'S'}</span></div>
+          <div class="kv-cell inset-box"><span class="kv-k">WAVE / SURCHARGE</span><span class="kv-v text-red">${totalSelected} msl${chassisCost > 0 ? ` • ${chassisCost} Cr` : ''}</span></div>
           <div class="kv-cell inset-box"><span class="kv-k">ARMOR / PAYLOAD</span><span class="kv-v text-amber">${totalHp} HP • ${totalDmg} DMG</span></div>
         </div>
 
@@ -1844,7 +2152,7 @@ export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDra
           <button class="btn btn-primary" style="flex:1;" data-action="missile-draft-pick-map" ${totalSelected === 0 ? 'disabled' : ''}>PICK ON MAP</button>
           ${
             selectedTarget
-              ? `<button class="btn btn-danger" style="flex:1.2;" data-action="missile-draft-launch" ${totalSelected === 0 ? 'disabled' : ''}>FIRE WAVE (${totalSelected})</button>`
+              ? `<button class="btn btn-danger" style="flex:1.2;" data-action="missile-draft-launch" ${totalSelected === 0 || outOfRange || state.factions.player.credits < chassisCost ? 'disabled' : ''}>FIRE WAVE (${totalSelected})</button>`
               : ''
           }
         </div>
@@ -1852,6 +2160,200 @@ export function renderMissileSalvoModal(state: GameState, draft: MissileSalvoDra
     </div>
   `;
 }
+
+export function renderCargoComposerModal(state: GameState, draft: CargoComposerDraft): string {
+  const playerColonies = getFactionColonies(state, 'player');
+  const origin = playerColonies.find((c) => c.id === draft.fromAsteroidId) ?? playerColonies[0];
+  if (!origin) return '';
+
+  const validTargets = playerColonies.filter((c) => c.id !== origin.id);
+  const selectedTarget = draft.targetAsteroidId
+    ? validTargets.find((a) => a.id === draft.targetAsteroidId) ?? null
+    : validTargets[0] ?? null;
+
+  const freightersAvail = origin.stationedShips.freighter ?? 0;
+  const capPerShip = SHIPS.freighter.cargoCapacity ?? 80;
+  const maxCap = freightersAvail * capPerShip;
+
+  let totalLoad = 0;
+  for (const ore of ORE_LIST) {
+    const avail = Math.floor(origin.oreStock[ore] ?? 0);
+    totalLoad += Math.min(avail, Math.max(0, Math.floor(draft.cargo[ore] ?? 0)));
+  }
+  const freightersNeeded = totalLoad > 0 ? Math.ceil(totalLoad / capPerShip) : 0;
+  const overCap = totalLoad > maxCap;
+
+  const rowsHtml = ORE_LIST.map((ore) => {
+    const avail = Math.floor(origin.oreStock[ore] ?? 0);
+    const cur = Math.min(avail, Math.max(0, Math.floor(draft.cargo[ore] ?? 0)));
+    const odef = ORES[ore];
+    return `<div class="stepper-row inset-box">
+      <div style="flex:1;min-width:0;">
+        <div class="mono" style="font-size:12px;font-weight:700;color:${odef.color};">${odef.short} ${odef.name} <span class="text-dim">(Vault: ${avail}u)</span></div>
+      </div>
+      <div class="row" style="gap:4px;flex-wrap:nowrap;">
+        <button class="btn btn-sm stepper-btn" data-action="cargo-draft-step" data-ore="${ore}" data-delta="-10" ${cur <= 0 ? 'disabled' : ''}>-10</button>
+        <span class="mono text-amber" style="min-width:30px;text-align:center;font-weight:700;">${cur}</span>
+        <button class="btn btn-sm stepper-btn" data-action="cargo-draft-step" data-ore="${ore}" data-delta="10" ${cur >= avail ? 'disabled' : ''}>+10</button>
+        <button class="btn btn-sm" data-action="cargo-draft-set" data-ore="${ore}" data-val="${avail}" ${avail === 0 || cur === avail ? 'disabled' : ''}>ALL</button>
+      </div>
+    </div>`;
+  }).join('');
+
+  return `
+    <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
+      <div class="title-card steel-panel" style="max-width:480px;max-height:88dvh;overflow-y:auto;">
+        <div class="section-header">
+          <span class="section-title text-cyan" style="font-size:14px;">DISPATCH CARGO SHUTTLE</span>
+          <span class="tag">${freightersAvail} FREIGHTER${freightersAvail === 1 ? '' : 'S'} (${maxCap}u)</span>
+        </div>
+
+        <div class="col" style="gap:6px;">
+          <div class="mono text-dim" style="font-size:11px;">ORIGIN VAULT: <strong class="text-cyan">${escapeHtml(origin.name)}</strong></div>
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">DESTINATION COLONY:</span>
+            <select id="cargo-draft-target" class="btn btn-sm" style="flex:1;max-width:250px;">
+              ${validTargets
+                .map(
+                  (a) =>
+                    `<option value="${a.id}" ${selectedTarget?.id === a.id ? 'selected' : ''}>${escapeHtml(a.name)} (${Math.floor(totalOreInBag(a.oreStock))}/${a.oreCapacity}u)</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="col" style="gap:5px;">
+          <div class="row-between mono" style="font-size:11px;">
+            <span class="text-dim">ORE MANIFEST</span>
+            <div class="row" style="gap:4px;">
+              <button class="btn btn-sm" data-action="cargo-draft-max">LOAD MAX</button>
+              <button class="btn btn-sm" data-action="cargo-draft-clear">CLEAR</button>
+            </div>
+          </div>
+          ${rowsHtml}
+        </div>
+
+        ${
+          overCap
+            ? `<div class="tag tag-war" style="padding:5px 8px;">CARGO (${totalLoad}u) EXCEEDS FREIGHTER HOLD (${maxCap}u)! Reduce manifest or build more Freighters.</div>`
+            : ''
+        }
+
+        <div class="kv-grid">
+          <div class="kv-cell inset-box"><span class="kv-k">TOTAL CARGO</span><span class="kv-v ${overCap ? 'text-red' : 'text-amber'}">${totalLoad} / ${maxCap}u</span></div>
+          <div class="kv-cell inset-box"><span class="kv-k">SHUTTLES USED</span><span class="kv-v text-cyan">${freightersNeeded} FRT</span></div>
+        </div>
+
+        <div class="row">
+          <button class="btn" style="flex:0.8;" data-action="close-cargo-composer">CANCEL</button>
+          <button class="btn btn-primary" style="flex:1;" data-action="cargo-draft-pick-map" ${totalLoad === 0 || overCap ? 'disabled' : ''}>PICK ON MAP</button>
+          ${
+            selectedTarget
+              ? `<button class="btn btn-green" style="flex:1.2;" data-action="cargo-draft-launch" ${totalLoad === 0 || overCap || freightersAvail <= 0 ? 'disabled' : ''}>SEND (${totalLoad}u)</button>`
+              : ''
+          }
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+export function renderAlienTradeModal(state: GameState, factionId: FactionId): string {
+  const f = state.factions[factionId];
+  if (!f || !f.alive) return '';
+
+  const p = state.factions.player;
+  const treatyMult = f.treatyWithPlayer === 'alliance' ? 1.12 : f.treatyWithPlayer === 'trade' ? 1.08 : 0.96;
+  const buyMult = f.treatyWithPlayer === 'alliance' ? 1.05 : f.treatyWithPlayer === 'trade' ? 1.12 : 1.28;
+  const bpDiscount = f.treatyWithPlayer === 'alliance' ? 0.8 : 0.9;
+  const canBuyBp = f.treatyWithPlayer === 'trade' || f.treatyWithPlayer === 'alliance';
+
+  const oreRows = ORE_LIST.map((ore) => {
+    const def = ORES[ore];
+    const pStock = Math.floor(p.oreStock[ore] ?? 0);
+    const aStock = Math.floor(f.oreStock[ore] ?? 0);
+    const isPref = f.preferredOre === ore;
+    const sellPrice = Math.round(state.market.prices[ore] * treatyMult * (isPref ? 1.25 : 1.0));
+    const buyPrice = Math.round(state.market.prices[ore] * buyMult);
+    return `<tr>
+      <td>
+        <strong style="color:${def.color}">${def.short}</strong>
+        ${isPref ? '<span class="tag tag-alliance" style="font-size:9px;padding:1px 4px;">+25%</span>' : ''}
+      </td>
+      <td class="mono">${pStock} / <span class="text-dim">${aStock}</span></td>
+      <td class="mono">
+        <button class="btn btn-sm btn-amber" data-action="alien-trade-ore" data-faction="${factionId}" data-dir="sell" data-ore="${ore}" data-amt="10" ${pStock <= 0 || f.credits < sellPrice ? 'disabled' : ''}>SELL 10 (${sellPrice})</button>
+      </td>
+      <td class="mono">
+        <button class="btn btn-sm btn-primary" data-action="alien-trade-ore" data-faction="${factionId}" data-dir="buy" data-ore="${ore}" data-amt="10" ${aStock <= 0 || p.credits < buyPrice ? 'disabled' : ''}>BUY 10 (${buyPrice})</button>
+      </td>
+    </tr>`;
+  }).join('');
+
+  const availableBps = f.blueprints.filter((bp) => !p.blueprints.includes(bp));
+  const bpHtml = !canBuyBp
+    ? '<div class="text-dim mono" style="font-size:11px;">Sign a Trade Pact or Alliance to purchase alien Sci-Tek blueprints at 10–20% off.</div>'
+    : availableBps.length === 0
+      ? '<div class="text-dim mono" style="font-size:11px;">No unique unlicensed blueprints available from this faction right now.</div>'
+      : `<div class="col" style="gap:5px;">
+          ${availableBps
+            .map((bpId) => {
+              const bp = BLUEPRINTS[bpId];
+              const price = Math.round(bp.costCredits * bpDiscount);
+              return `<div class="row-between inset-box" style="padding:6px 8px;border-radius:3px;">
+                <div>
+                  <strong class="mono" style="font-size:12px;">${bp.name}</strong>
+                  <div class="text-dim" style="font-size:11px;">${bp.description}</div>
+                </div>
+                <button class="btn btn-sm btn-green" data-action="alien-buy-blueprint" data-faction="${factionId}" data-bp="${bpId}" ${p.credits < price ? 'disabled' : ''}>ACQUIRE (${price} Cr)</button>
+              </div>`;
+            })
+            .join('')}
+        </div>`;
+
+  return `
+    <div class="overlay-screen" style="z-index:48;justify-content:center;align-items:center;padding:14px;background:rgba(4,8,12,0.88);">
+      <div class="title-card steel-panel" style="max-width:540px;max-height:88dvh;overflow-y:auto;">
+        <div class="faction-head">
+          ${getFactionPortraitSvg(factionId)}
+          <div style="flex:1;min-width:0;">
+            <div class="row-between">
+              <strong style="color:${f.color};font-size:15px;">DIRECT TRADE: ${escapeHtml(f.name)}</strong>
+              <button class="btn btn-sm" data-action="close-alien-trade">✕</button>
+            </div>
+            <div class="text-dim mono" style="font-size:11px;">
+              Their Treasury: ${Math.round(f.credits).toLocaleString()} Cr • Your Credits: ${Math.round(p.credits).toLocaleString()} Cr • Preferred: <span style="color:${ORES[f.preferredOre].color}">${ORES[f.preferredOre].name} (+25%)</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-section inset-box">
+          <div class="section-header">
+            <span class="section-title">Direct Ore Barter (Available Anytime)</span>
+            <span class="tag">${f.treatyWithPlayer.replace('_', ' ').toUpperCase()}</span>
+          </div>
+          <div style="overflow-x:auto;">
+            <table class="market-table">
+              <thead><tr><th>Ore</th><th>You / Them</th><th>Sell to Them</th><th>Buy from Them</th></tr></thead>
+              <tbody>${oreRows}</tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel-section inset-box">
+          <div class="section-header">
+            <span class="section-title">Alien Blueprint Exchange (${Math.round((1 - bpDiscount) * 100)}% Discount)</span>
+          </div>
+          ${bpHtml}
+        </div>
+
+        <button class="btn w-full" data-action="close-alien-trade">CLOSE EXCHANGE</button>
+      </div>
+    </div>
+  `;
+}
+
 
 
 

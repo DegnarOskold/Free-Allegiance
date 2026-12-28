@@ -44,6 +44,25 @@ export function getFactionPortraitSvg(factionId: FactionId): string {
         <polygon points="40,26 34,27 39,29" fill="#d8b4fe"/>
         <circle cx="32" cy="36" r="1.6" fill="#b085f5"/>
       </svg>`;
+    case 'krellian':
+      return `<svg viewBox="0 0 64 64" class="portrait-svg" aria-hidden="true">
+        <rect width="64" height="64" fill="#1b120b"/>
+        <path d="M8 62 L14 40 L50 40 L56 62 Z" fill="#4f331d" stroke="#fb923c" stroke-width="1.6"/>
+        <polygon points="18,14 46,14 50,36 40,44 24,44 14,36" fill="#6b4423" stroke="#fed7aa" stroke-width="1.6"/>
+        <rect x="20" y="21" width="24" height="7" fill="#1c1108" stroke="#fb923c"/>
+        <line x1="22" y1="24.5" x2="42" y2="24.5" stroke="#fdba74" stroke-width="2.4"/>
+        <path d="M24 35 L28 38 L36 38 L40 35" fill="none" stroke="#fb923c" stroke-width="1.8"/>
+      </svg>`;
+    case 'zephyri':
+      return `<svg viewBox="0 0 64 64" class="portrait-svg" aria-hidden="true">
+        <rect width="64" height="64" fill="#091a1a"/>
+        <path d="M12 62 C14 44 22 39 32 39 C42 39 50 44 52 62 Z" fill="#134e4a" stroke="#2dd4bf" stroke-width="1.5"/>
+        <path d="M32 7 C44 11 47 26 42 38 C38 44 26 44 22 38 C17 26 20 11 32 7 Z" fill="#0f766e" stroke="#99f6e4" stroke-width="1.5"/>
+        <ellipse cx="25" cy="25" rx="3.2" ry="5" fill="#99f6e4"/>
+        <ellipse cx="39" cy="25" rx="3.2" ry="5" fill="#99f6e4"/>
+        <circle cx="32" cy="17" r="2.2" fill="#5eead4"/>
+        <path d="M27 34 Q32 37 37 34" fill="none" stroke="#99f6e4" stroke-width="1.4"/>
+      </svg>`;
     default:
       return `<svg viewBox="0 0 64 64" class="portrait-svg" aria-hidden="true">
         <rect width="64" height="64" fill="#0b151e"/>

@@ -1,4 +1,5 @@
-import { ROCK_TYPES, WARHEADS } from '../data/catalog';
+import { ROCK_TYPES, SHIPS, WARHEADS, totalMissilesInBag, totalOreInBag, totalShipsInBag } from '../data/catalog';
+import { getColonySensorRadius, isPointInPlayerSensors } from '../engine/commands';
 import type { Asteroid, FleetInFlight, GameState } from '../types/game';
 
 export interface Camera2D {
@@ -8,7 +9,7 @@ export interface Camera2D {
 }
 
 export interface TargetModeOverlay {
-  kind: 'missile' | 'fleet' | 'thruster' | 'espionage' | 'redirect';
+  kind: 'missile' | 'fleet' | 'thruster' | 'espionage' | 'redirect' | 'cargo';
   fromAsteroidId?: string;
   fleetId?: string;
   label: string;
@@ -234,6 +235,37 @@ export function renderSectorMap(
     ctx.stroke();
   }
 
+  // Draw player sensor coverage rings first (underneath territory & asteroids)
+  if (state.settings.showSensorRings && (!state.isDemoMode || state.enforceSensorFogInDemo)) {
+    const flare = state.activeHazard?.kind === 'solar_flare';
+    for (const ast of state.asteroids) {
+      if (ast.owner !== 'player') continue;
+      const rad = getColonySensorRadius(state, ast);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(ast.x, ast.y, rad, 0, Math.PI * 2);
+      ctx.fillStyle = flare ? 'rgba(245, 158, 11, 0.035)' : 'rgba(34, 211, 238, 0.035)';
+      ctx.fill();
+      ctx.strokeStyle = flare ? 'rgba(245, 158, 11, 0.24)' : 'rgba(34, 211, 238, 0.2)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([8, 6]);
+      ctx.stroke();
+      ctx.restore();
+    }
+    for (const flt of state.fleets) {
+      if (flt.owner !== 'player' || (flt.ships.scout ?? 0) <= 0) continue;
+      const scoutR = (SHIPS.scout.sensorRange ?? 160) * (flare ? 0.55 : 1);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(flt.x, flt.y, scoutR, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.16)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([5, 5]);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   // Draw territory rings & thruster lines first
   for (const ast of state.asteroids) {
     if (ast.owner && state.settings.showTerritoryRings) {
@@ -282,7 +314,6 @@ export function renderSectorMap(
 
   // Draw asteroids
   for (const ast of state.asteroids) {
-    // Active thruster exhaust glow
     if (ast.thrusterTarget) {
       const ang = Math.atan2(ast.vy, ast.vx) + Math.PI;
       const ex = ast.x + Math.cos(ang) * (ast.radius + 6);
@@ -302,6 +333,15 @@ export function renderSectorMap(
       ctx.arc(ast.x, ast.y, ast.radius + 6, 0, Math.PI * 2);
       ctx.strokeStyle = 'rgba(56, 214, 240, 0.65)';
       ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+
+    // Plague outbreak green bio-ring
+    if (ast.owner && (ast.plagueTimer ?? 0) > 0) {
+      ctx.beginPath();
+      ctx.arc(ast.x, ast.y, ast.radius + 4 + Math.sin(nowSec * 8) * 1.5, 0, Math.PI * 2);
+      ctx.strokeStyle = '#a3e635';
+      ctx.lineWidth = 1.8;
       ctx.stroke();
     }
 
@@ -341,13 +381,9 @@ export function renderSectorMap(
 
     // Stationed ships sitting visibly in stationary orbit around owned / reconnoitered asteroids
     if (ast.owner && (ast.owner === 'player' || ast.intelTimer > 0)) {
-      const totalStationed =
-        ast.stationedShips.scout +
-        ast.stationedShips.colony_ship +
-        ast.stationedShips.interceptor +
-        ast.stationedShips.frigate;
+      const totalStationed = totalShipsInBag(ast.stationedShips);
       if (totalStationed > 0) {
-        const pips = Math.min(6, totalStationed);
+        const pips = Math.min(7, totalStationed);
         const fColor = state.factions[ast.owner].color;
         const orbitR = ast.radius + 9;
         for (let p = 0; p < pips; p++) {
@@ -377,6 +413,7 @@ export function renderSectorMap(
     if (targetMode && ast.id !== targetMode.fromAsteroidId) {
       const valid =
         (targetMode.kind === 'espionage' && ast.owner !== null && ast.owner !== 'player') ||
+        (targetMode.kind === 'cargo' && ast.owner === 'player') ||
         targetMode.kind === 'missile' ||
         targetMode.kind === 'fleet' ||
         targetMode.kind === 'redirect';
@@ -389,7 +426,7 @@ export function renderSectorMap(
             ? 'rgba(239, 83, 80, 0.8)'
             : targetMode.kind === 'espionage'
               ? 'rgba(176, 133, 245, 0.85)'
-              : targetMode.kind === 'redirect'
+              : targetMode.kind === 'redirect' || targetMode.kind === 'cargo'
                 ? 'rgba(56, 214, 214, 0.85)'
                 : 'rgba(240, 168, 48, 0.8)';
         ctx.lineWidth = 1.8;
@@ -410,9 +447,7 @@ export function renderSectorMap(
       ctx.stroke();
       ctx.font = '700 10px "Share Tech Mono", monospace';
       ctx.textAlign = 'center';
-      const tag = battleHere
-        ? '⚔ BATTLE'
-        : `▼ MISSILE×${fallingMissilesHere.length}`;
+      const tag = battleHere ? '⚔ BATTLE' : `▼ MISSILE×${fallingMissilesHere.length}`;
       const tw = ctx.measureText(tag).width + 8;
       const ty = ast.y - ast.radius - 12 - pulse * 2;
       ctx.fillStyle = 'rgba(64, 14, 14, 0.92)';
@@ -454,39 +489,43 @@ export function renderSectorMap(
     ctx.textAlign = 'center';
     ctx.fillStyle = 'rgba(7, 11, 16, 0.78)';
     const labelY = ast.y + ast.radius + 22;
-    const textW = ctx.measureText(ast.name).width + 10;
+    const roleTag = ast.owner === 'player' ? (ast.logisticsRole === 'depot' ? ' [DEP]' : ast.logisticsRole === 'exporter' ? ' [EXP]' : '') : '';
+    const fullName = ast.name + roleTag;
+    const textW = ctx.measureText(fullName).width + 10;
     ctx.fillRect(ast.x - textW / 2, labelY - 11, textW, 15);
     ctx.fillStyle = labelColor;
-    ctx.fillText(ast.name, ast.x, labelY);
+    ctx.fillText(fullName, ast.x, labelY);
 
-    // Compact badge: colony count/ships/missiles or unscanned ?
     if (!ast.owner && !ast.scannedByPlayer) {
       ctx.font = '700 10px "Share Tech Mono", monospace';
       ctx.fillStyle = '#64748b';
       ctx.fillText('UNSCANNED', ast.x, labelY + 12);
     } else if (ast.owner === 'player') {
-      const shipsTotal =
-        ast.stationedShips.scout +
-        ast.stationedShips.colony_ship +
-        ast.stationedShips.interceptor +
-        ast.stationedShips.frigate;
-      const mslTotal =
-        ast.missiles.standard + ast.missiles.emp + ast.missiles.cluster + ast.missiles.nuclear;
+      const shipsTotal = totalShipsInBag(ast.stationedShips);
+      const mslTotal = totalMissilesInBag(ast.missiles);
+      const orePct = Math.round((totalOreInBag(ast.oreStock) / Math.max(1, ast.oreCapacity)) * 100);
       ctx.font = '600 10px "Share Tech Mono", monospace';
-      ctx.fillStyle = '#94a3b8';
-      ctx.fillText(`POP ${Math.floor(ast.population)} | S:${shipsTotal} M:${mslTotal}`, ast.x, labelY + 12);
+      ctx.fillStyle = (ast.plagueTimer ?? 0) > 0 ? '#a3e635' : orePct >= 95 ? '#f59e0b' : '#94a3b8';
+      ctx.fillText(
+        `${(ast.plagueTimer ?? 0) > 0 ? 'BIO! ' : ''}S:${shipsTotal} M:${mslTotal} ORE:${orePct}%`,
+        ast.x,
+        labelY + 12
+      );
     }
   }
 
-  // Draw missiles in flight
+  // Draw missiles in flight (filtered by Sensor Coverage & Stealth for enemy missiles!)
   for (const m of state.missiles) {
+    if (m.owner !== 'player' && !isPointInPlayerSensors(state, m.x, m.y, Boolean(m.cloaked))) {
+      continue;
+    }
     const def = WARHEADS[m.warhead];
     const target = state.asteroids.find((a) => a.id === m.targetAsteroidId);
     if (target) {
       ctx.beginPath();
       ctx.moveTo(m.x, m.y);
       ctx.lineTo(target.x, target.y);
-      ctx.strokeStyle = 'rgba(239, 83, 80, 0.2)';
+      ctx.strokeStyle = m.cloaked ? 'rgba(129, 140, 248, 0.28)' : 'rgba(239, 83, 80, 0.2)';
       ctx.lineWidth = 1;
       ctx.setLineDash([4, 4]);
       ctx.stroke();
@@ -494,7 +533,8 @@ export function renderSectorMap(
     }
 
     const ang = Math.atan2(m.vy, m.vx);
-    // Exhaust trail
+    ctx.save();
+    if (m.cloaked) ctx.globalAlpha = 0.62;
     ctx.beginPath();
     ctx.moveTo(m.x, m.y);
     ctx.lineTo(m.x - Math.cos(ang) * 18, m.y - Math.sin(ang) * 18);
@@ -502,11 +542,9 @@ export function renderSectorMap(
     ctx.lineWidth = 2.6;
     ctx.stroke();
 
-    // Warhead nose
-    ctx.save();
     ctx.translate(m.x, m.y);
     ctx.rotate(ang);
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = m.cloaked ? '#a5b4fc' : '#ffffff';
     ctx.beginPath();
     ctx.moveTo(6, 0);
     ctx.lineTo(-4, -3);
@@ -516,18 +554,22 @@ export function renderSectorMap(
     ctx.restore();
   }
 
-  // Draw fleets in flight
+  // Draw fleets in flight (filtered by Sensor Coverage & Stealth for enemy fleets!)
   for (const flt of state.fleets) {
+    if (flt.owner !== 'player' && !isPointInPlayerSensors(state, flt.x, flt.y, Boolean(flt.cloaked))) {
+      continue;
+    }
     const f = state.factions[flt.owner];
     const target = state.asteroids.find((a) => a.id === flt.targetAsteroidId);
     const ang = target ? Math.atan2(target.y - flt.y, target.x - flt.x) : 0;
     const isSelFleet = selectedFleetId !== null && flt.id === selectedFleetId;
+    const isCargo = flt.mission === 'cargo';
 
     if (target) {
       ctx.beginPath();
       ctx.moveTo(flt.x, flt.y);
       ctx.lineTo(target.x, target.y);
-      ctx.strokeStyle = isSelFleet ? '#f0a830' : f.color;
+      ctx.strokeStyle = isSelFleet ? '#f0a830' : isCargo ? '#f59e0b' : f.color;
       ctx.globalAlpha = isSelFleet ? 0.85 : 0.28;
       ctx.lineWidth = isSelFleet ? 2.2 : 1.4;
       ctx.setLineDash([5, 5]);
@@ -548,27 +590,35 @@ export function renderSectorMap(
     }
 
     ctx.save();
+    if (flt.cloaked) ctx.globalAlpha = 0.62;
     ctx.translate(flt.x, flt.y);
     ctx.rotate(ang);
-    ctx.fillStyle = f.color;
-    ctx.strokeStyle = isSelFleet ? '#fde047' : '#070b10';
+    ctx.fillStyle = isCargo ? '#f0a830' : f.color;
+    ctx.strokeStyle = isSelFleet ? '#fde047' : flt.cloaked ? '#818cf8' : '#070b10';
     ctx.lineWidth = isSelFleet ? 1.8 : 1.2;
-    ctx.beginPath();
-    ctx.moveTo(11, 0);
-    ctx.lineTo(-7.5, -7);
-    ctx.lineTo(-3.5, 0);
-    ctx.lineTo(-7.5, 7);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    if (isCargo) {
+      ctx.fillRect(-7, -4.5, 14, 9);
+      ctx.strokeRect(-7, -4.5, 14, 9);
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(11, 0);
+      ctx.lineTo(-7.5, -7);
+      ctx.lineTo(-3.5, 0);
+      ctx.lineTo(-7.5, 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
 
-    const count =
-      flt.ships.scout + flt.ships.colony_ship + flt.ships.interceptor + flt.ships.frigate;
+    const count = totalShipsInBag(flt.ships);
     ctx.font = '700 10px "Share Tech Mono", monospace';
     ctx.textAlign = 'center';
-    ctx.fillStyle = isSelFleet ? '#fde047' : f.color;
-    ctx.fillText(`${flt.mission.slice(0, 3).toUpperCase()}×${count}`, flt.x, flt.y - 12);
+    ctx.fillStyle = isSelFleet ? '#fde047' : isCargo ? '#f59e0b' : f.color;
+    const tag = isCargo
+      ? `ORE ${Math.round(totalOreInBag(flt.cargo ?? {}))}u`
+      : `${flt.cloaked ? 'CLK ' : ''}${flt.mission.slice(0, 3).toUpperCase()}×${count}`;
+    ctx.fillText(tag, flt.x, flt.y - 12);
   }
 
   // Visual effects in sector scope

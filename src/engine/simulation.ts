@@ -4,19 +4,27 @@ import {
   BLUEPRINTS,
   BUILDINGS,
   ORE_LIST,
-  ORES,
   SECONDS_PER_DAY,
+  SHIP_CLASS_LIST,
   SHIPS,
+  WARHEAD_LIST,
   WARHEADS,
+  emptyShipBag,
+  totalOreInBag,
+  totalShipsInBag,
 } from '../data/catalog';
 import {
   addEffect,
   allocId,
   countFactionBuildings,
+  dispatchCargoShuttle,
   dispatchFleet,
   getBuildSpeedMultiplier,
+  getColonyAgentBonuses,
   getColonyRepairRatePerSec,
   getFactionColonies,
+  getFactionRelation,
+  getFactionTreaty,
   hasAdvisor,
   launchMissile,
   placeBuilding,
@@ -24,9 +32,16 @@ import {
   queueMissile,
   queueShip,
   resolvePendingProposal,
+  setFactionRelation,
+  setFactionTreaty,
   type SoundCue,
 } from './commands';
-import { placeInitialBuilding, recomputeColonyStats } from './generator';
+import {
+  placeInitialBuilding,
+  recomputeColonyStats,
+  syncAllFactionOreStocks,
+  syncFactionOreStock,
+} from './generator';
 import type {
   ActiveBattle,
   Asteroid,
@@ -36,7 +51,10 @@ import type {
   FactionId,
   FleetInFlight,
   GameState,
+  MissileChassis,
   MissileInFlight,
+  OreBag,
+  OreType,
   ShipClass,
   SurfaceMissileEntity,
   WarheadType,
@@ -55,18 +73,11 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
     autosaveDue: false,
   };
 
-  if (!Array.isArray(state.battles)) {
-    state.battles = [];
-  }
-  if (!Array.isArray(state.surfaceMissiles)) {
-    state.surfaceMissiles = [];
-  }
-  if (!Array.isArray(state.surfaceBeams)) {
-    state.surfaceBeams = [];
-  }
-  if (!Array.isArray(state.departingShips)) {
-    state.departingShips = [];
-  }
+  if (!Array.isArray(state.battles)) state.battles = [];
+  if (!Array.isArray(state.surfaceMissiles)) state.surfaceMissiles = [];
+  if (!Array.isArray(state.surfaceBeams)) state.surfaceBeams = [];
+  if (!Array.isArray(state.departingShips)) state.departingShips = [];
+  if (!Array.isArray(state.agents)) state.agents = [];
 
   // Visual effects always tick gently even if paused (capped)
   const fxDt = Math.min(0.1, rawDtSeconds);
@@ -82,8 +93,8 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
   }
 
   const totalDt = Math.min(0.15, rawDtSeconds) * state.speed;
-  // Sub-step large dt values (e.g. at 8x speed) to keep missiles, lasers, collisions, and battles smooth
-  const steps = Math.max(1, Math.ceil(totalDt / 0.25));
+  // Crisp sub-stepping up to 16x speed so missiles, flak/lasers, collisions, and battles never skip
+  const steps = Math.max(1, Math.ceil(totalDt / 0.16));
   const dt = totalDt / steps;
 
   for (let step = 0; step < steps; step++) {
@@ -101,30 +112,40 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
     // 1. Asteroid drift, thrusters & kinetic collisions
     updateAsteroidsPhysics(state, dt, result.sounds);
 
-    // 2. Colonies (construction, auto-repairs, production, shields, economy)
+    // 2. Colonies (construction, auto-repairs, mining, tax/crime/plague, shields, queues)
     updateColonies(state, dt, daysElapsed, result.sounds);
 
-    // 3. TetraCorp supply convoy & market
+    // 3. Automated Cargo Shuttles between Exporter rocks & Depots
+    updateAutoShuttles(state, dt);
+
+    // 4. Physical Agent transit, undercover intel, and cooldowns
+    updateAgents(state, dt, result.sounds);
+
+    // 5. TetraCorp supply convoy & market
     updateMarket(state, dt, result.sounds);
 
-    // 4. Missiles in space & descending surface missiles (intercepted live over Colony Surface!)
+    // 6. Missiles in space & descending surface missiles (intercepted live over Colony Surface!)
     updateMissiles(state, dt, result.sounds);
     updateSurfaceMissiles(state, dt, result.sounds);
 
-    // 5. Fleets in flight & arrivals / colonization / launching battles
+    // 7. Fleets in flight, deep-space fleet skirmishes & arrivals
     updateFleets(state, dt, result.sounds);
+    updateDeepSpaceSkirmishes(state, dt, result.sounds);
 
-    // 6. Real-time orbital/surface battles over contested colonies
+    // 8. Real-time orbital/surface battles over contested colonies
     updateBattles(state, dt, result.sounds);
 
-    // 7. Alien AI brains & diplomatic deliberations
+    // 9. Dynamic Sector Hazards (campaign only)
+    updateHazards(state, dt, result.sounds);
+
+    // 10. Alien AI brains (including AI-vs-AI diplomacy & wars) & diplomatic deliberations
     updatePendingProposals(state, dt, result.sounds);
     updateAIFactions(state, dt, daysElapsed, result.sounds);
 
-    // 8. Check victory & defeat conditions
+    // 11. Check victory & defeat conditions
     checkOutcome(state, result.sounds);
 
-    // 9. Autosave trigger every 120 game days (~4 min at 1x, never during isolated training demos)
+    // 12. Autosave trigger every 120 game days (never during isolated training demos)
     if (!state.isDemoMode && state.stardateDay - state.lastAutosaveDay >= 120) {
       state.lastAutosaveDay = state.stardateDay;
       result.autosaveDue = true;
@@ -137,33 +158,27 @@ export function tickGame(state: GameState, rawDtSeconds: number): TickResult {
 function updateAsteroidsPhysics(state: GameState, dt: number, sounds: SoundCue[]): void {
   const margin = 42;
   for (const ast of state.asteroids) {
-    // Mass-Driver Thruster steering
     if (ast.thrusterTarget && ast.owner) {
       const hasEngine = ast.buildings.some(
-        (b) =>
-          b.type === 'asteroid_engine' &&
-          b.buildProgress >= 1 &&
-          b.enabled &&
-          b.empDisabledTimer <= 0 &&
-          ast.empStormTimer <= 0
+        (b) => b.type === 'asteroid_engine' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
       );
-      if (!hasEngine) {
+      if (!hasEngine || ast.empStormTimer > 0) {
         ast.thrusterTarget = null;
       } else {
         const dx = ast.thrusterTarget.x - ast.x;
         const dy = ast.thrusterTarget.y - ast.y;
         const dist = Math.hypot(dx, dy);
-        if (dist < 14) {
+        if (dist < 10) {
           ast.thrusterTarget = null;
           ast.vx *= 0.25;
           ast.vy *= 0.25;
         } else {
-          const desiredSpeed = 12;
+          const desiredSpeed = Math.min(26, 11 + dist * 0.11);
           const ax = (dx / dist) * desiredSpeed;
           const ay = (dy / dist) * desiredSpeed;
-          const blend = Math.min(1, dt * 1.1);
-          ast.vx += (ax - ast.vx) * blend;
-          ast.vy += (ay - ast.vy) * blend;
+          const accel = Math.min(1, dt * 1.45);
+          ast.vx += (ax - ast.vx) * accel;
+          ast.vy += (ay - ast.vy) * accel;
         }
       }
     }
@@ -171,25 +186,23 @@ function updateAsteroidsPhysics(state: GameState, dt: number, sounds: SoundCue[]
     ast.x += ast.vx * dt;
     ast.y += ast.vy * dt;
 
-    // Soft bounce off sector borders
     if (ast.x < margin + ast.radius) {
       ast.x = margin + ast.radius;
-      ast.vx = Math.abs(ast.vx) * 0.8;
+      ast.vx = Math.abs(ast.vx) * 0.85;
     } else if (ast.x > state.sectorWidth - margin - ast.radius) {
       ast.x = state.sectorWidth - margin - ast.radius;
-      ast.vx = -Math.abs(ast.vx) * 0.8;
+      ast.vx = -Math.abs(ast.vx) * 0.85;
     }
-
     if (ast.y < margin + ast.radius) {
       ast.y = margin + ast.radius;
-      ast.vy = Math.abs(ast.vy) * 0.8;
+      ast.vy = Math.abs(ast.vy) * 0.85;
     } else if (ast.y > state.sectorHeight - margin - ast.radius) {
       ast.y = state.sectorHeight - margin - ast.radius;
-      ast.vy = -Math.abs(ast.vy) * 0.8;
+      ast.vy = -Math.abs(ast.vy) * 0.85;
     }
   }
 
-  // Asteroid-to-asteroid elastic/kinetic collision check
+  // Pairwise asteroid collision detection & elastic/kinetic impact resolution
   for (let i = 0; i < state.asteroids.length; i++) {
     for (let j = i + 1; j < state.asteroids.length; j++) {
       const a = state.asteroids[i];
@@ -197,44 +210,44 @@ function updateAsteroidsPhysics(state: GameState, dt: number, sounds: SoundCue[]
       const dx = b.x - a.x;
       const dy = b.y - a.y;
       const dist = Math.hypot(dx, dy);
-      const minDist = a.radius + b.radius + 4;
+      const minDist = a.radius + b.radius + 3;
 
       if (dist < minDist && dist > 0.001) {
         const nx = dx / dist;
         const ny = dy / dist;
         const overlap = minDist - dist;
-        a.x -= nx * (overlap * 0.55);
-        a.y -= ny * (overlap * 0.55);
-        b.x += nx * (overlap * 0.55);
-        b.y += ny * (overlap * 0.55);
+        const totalMass = a.mass + b.mass;
+
+        a.x -= nx * overlap * (b.mass / totalMass);
+        a.y -= ny * overlap * (b.mass / totalMass);
+        b.x += nx * overlap * (a.mass / totalMass);
+        b.y += ny * overlap * (a.mass / totalMass);
 
         const rvx = b.vx - a.vx;
         const rvy = b.vy - a.vy;
-        const relVel = rvx * nx + rvy * ny;
+        const relVelNormal = rvx * nx + rvy * ny;
 
-        if (relVel < 0) {
-          const impactSpeed = Math.abs(relVel);
-          const impulse = (-(1 + 0.65) * relVel) / (1 / a.mass + 1 / b.mass);
+        if (relVelNormal < 0) {
+          const restitution = 0.72;
+          const impulse = (-(1 + restitution) * relVelNormal) / (1 / a.mass + 1 / b.mass);
           a.vx -= (impulse / a.mass) * nx;
           a.vy -= (impulse / a.mass) * ny;
           b.vx += (impulse / b.mass) * nx;
           b.vy += (impulse / b.mass) * ny;
 
-          // If high-velocity impact (e.g. thruster-rammed asteroid!), deal massive kinetic damage!
-          if (impactSpeed >= 6) {
-            const kineticDmg = Math.round(impactSpeed * 24);
-            const midX = (a.x + b.x) / 2;
-            const midY = (a.y + b.y) / 2;
+          const impactSpeed = Math.abs(relVelNormal);
+          if (impactSpeed > 7.5 || a.thrusterTarget || b.thrusterTarget) {
+            const kineticDmg = Math.min(480, Math.round(impactSpeed * 22));
             addEffect(state, {
               kind: 'collision',
               scope: 'sector',
-              x: midX,
-              y: midY,
-              color: '#ff8a3d',
-              radius: (a.radius + b.radius) * 1.4,
-              duration: 1.1,
+              x: (a.x + b.x) / 2,
+              y: (a.y + b.y) / 2,
+              color: '#f59e0b',
+              radius: (a.radius + b.radius) * 1.15,
+              duration: 0.9,
             });
-            sounds.push('nuke');
+            sounds.push('explosion');
 
             const aDrivenByPlayer = a.owner === 'player' && a.thrusterTarget !== null;
             const bDrivenByPlayer = b.owner === 'player' && b.thrusterTarget !== null;
@@ -293,8 +306,6 @@ function updateColonies(
   daysElapsed: number,
   sounds: SoundCue[]
 ): void {
-  const playerMinerBonus = hasAdvisor(state, 'miner') ? 1.28 : 1.0;
-
   for (const ast of state.asteroids) {
     if (ast.intelTimer > 0 && ast.owner !== 'player') {
       ast.intelTimer = Math.max(0, ast.intelTimer - dt);
@@ -303,10 +314,25 @@ function updateColonies(
     if (!ast.owner) continue;
     const ownerId = ast.owner;
     const faction = state.factions[ownerId];
-    const buildSpeed = getBuildSpeedMultiplier(state, ownerId);
+    const agBonus = getColonyAgentBonuses(state, ast);
+    const buildSpeed = getBuildSpeedMultiplier(state, ownerId, ast);
 
     if (ast.empStormTimer > 0) {
       ast.empStormTimer = Math.max(0, ast.empStormTimer - dt);
+    }
+
+    // Plague outbreak progression (Medical Center cures 7x faster!)
+    if ((ast.plagueTimer ?? 0) > 0) {
+      const medBays = ast.buildings.filter(
+        (b) => b.type === 'medical_bay' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
+      ).length;
+      const cureRate = medBays > 0 ? 1 + medBays * 6.5 : 1;
+      ast.plagueTimer = Math.max(0, ast.plagueTimer - dt * cureRate);
+      if (ast.plagueTimer === 0 && ownerId === 'player') {
+        pushAlert(state, 'success', `Plague Contained: ${ast.name}`, 'Medical teams eradicated the Xenophage outbreak.', {
+          asteroidId: ast.id,
+        });
+      }
     }
 
     let statsChanged = false;
@@ -347,10 +373,12 @@ function updateColonies(
       ast.shieldHitFlash = Math.max(0, ast.shieldHitFlash - dt * 2.4);
     }
 
-    // Shield recharge (paused while under active orbital bombardment!)
+    // Shield recharge (paused while under active orbital battle or Solar Flare)
     const underOrbitalAttack = (state.battles ?? []).some((b) => b.asteroidId === ast.id);
     if (ast.shieldMax > 0 && ast.empStormTimer <= 0 && powerRatio >= 0.8 && !underOrbitalAttack) {
-      ast.shieldCurrent = Math.min(ast.shieldMax, ast.shieldCurrent + dt * (2.2 + ast.shieldMax * 0.008));
+      const flareDrain = state.activeHazard?.kind === 'solar_flare' ? -1.4 : 1.0;
+      const delta = flareDrain < 0 ? flareDrain * dt : dt * (1.5 + ast.shieldMax * 0.006);
+      ast.shieldCurrent = Math.max(0, Math.min(ast.shieldMax, ast.shieldCurrent + delta));
     }
 
     // Missile queue progression
@@ -363,7 +391,7 @@ function updateColonies(
         const rate = (1 + (siloCount - 1) * 0.5) * powerRatio * buildSpeed;
         item.progress += (dt * rate) / item.buildTime;
         if (item.progress >= 1) {
-          ast.missiles[item.warhead] += 1;
+          ast.missiles[item.warhead] = (ast.missiles[item.warhead] ?? 0) + 1;
           ast.missileQueue.shift();
           if (ownerId === 'player') sounds.push('complete');
         }
@@ -379,7 +407,7 @@ function updateColonies(
         const item = ast.shipQueue[0];
         item.progress += (dt * powerRatio * buildSpeed) / item.buildTime;
         if (item.progress >= 1) {
-          ast.stationedShips[item.shipClass] += 1;
+          ast.stationedShips[item.shipClass] = (ast.stationedShips[item.shipClass] ?? 0) + 1;
           ast.shipQueue.shift();
           if (ownerId === 'player') {
             state.stats.shipsBuilt += 1;
@@ -389,34 +417,47 @@ function updateColonies(
       }
     }
 
-    // Ore extraction (continuous — scaled to match 8s game days)
+    // Per-Asteroid Ore Extraction (capped at ast.oreCapacity!)
     const activeMines = ast.buildings.filter(
-      (b) => b.type === 'ore_mine' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
+      (b) =>
+        (b.type === 'ore_mine' || b.type === 'deep_drill') &&
+        b.buildProgress >= 1 &&
+        b.enabled &&
+        b.empDisabledTimer <= 0
     );
     if (activeMines.length > 0) {
-      const activeRefineries = ast.buildings.filter(
-        (b) => b.type === 'ore_refinery' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
-      ).length;
-      const refineryMult = Math.min(2.0, 1 + activeRefineries * 0.45);
-      const minerMult = ownerId === 'player' ? playerMinerBonus : 1.0;
+      let currentStored = totalOreInBag(ast.oreStock);
+      const room = Math.max(0, ast.oreCapacity - currentStored);
+      if (room > 0.01) {
+        const activeRefineries = ast.buildings.filter(
+          (b) => b.type === 'ore_refinery' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
+        ).length;
+        const refineryMult = Math.min(2.2, 1 + activeRefineries * 0.45);
+        const minerMult = agBonus.miningMult;
 
-      for (const mine of activeMines) {
-        const tile = ast.tiles[mine.y * ast.gridSize + mine.x];
-        const veinOre = tile?.terrain === 'vein' ? tile.veinOre : undefined;
-        for (const ore of ORE_LIST) {
-          if (ast.oreDeposits[ore] <= 0) continue;
-          const veinBonus = veinOre === ore ? 2.15 : 1.0;
-          const baseRate = 0.05 * ast.oreRichness[ore] * veinBonus * refineryMult * minerMult * powerRatio;
-          const extracted = Math.min(ast.oreDeposits[ore], baseRate * dt);
-          if (extracted > 0) {
-            ast.oreDeposits[ore] = Number((ast.oreDeposits[ore] - extracted).toFixed(3));
-            faction.oreStock[ore] = Number((faction.oreStock[ore] + extracted).toFixed(3));
+        for (const mine of activeMines) {
+          const tile = ast.tiles[mine.y * ast.gridSize + mine.x];
+          const veinOre = tile?.terrain === 'vein' ? tile.veinOre : undefined;
+          const drillMult = mine.type === 'deep_drill' ? 2.2 : 1.0;
+
+          for (const ore of ORE_LIST) {
+            if (ast.oreDeposits[ore] <= 0) continue;
+            const remainingRoom = Math.max(0, ast.oreCapacity - currentStored);
+            if (remainingRoom <= 0.005) break;
+            const veinBonus = veinOre === ore ? 2.15 : 1.0;
+            const baseRate = 0.036 * ast.oreRichness[ore] * veinBonus * drillMult * refineryMult * minerMult * powerRatio;
+            const extracted = Math.min(ast.oreDeposits[ore], remainingRoom, baseRate * dt);
+            if (extracted > 0) {
+              ast.oreDeposits[ore] = Number((ast.oreDeposits[ore] - extracted).toFixed(3));
+              ast.oreStock[ore] = Number((ast.oreStock[ore] + extracted).toFixed(3));
+              currentStored += extracted;
+            }
           }
         }
       }
     }
 
-    // Repair Facility automated gradual repairs across all damaged structures
+    // Automated Repair Facility gradual repairs
     const repairRate = getColonyRepairRatePerSec(state, ast);
     if (repairRate > 0) {
       const damaged = ast.buildings.filter((b) => b.buildProgress >= 1 && b.hp < b.maxHp);
@@ -434,31 +475,87 @@ function updateColonies(
       }
     }
 
-    // Daily economy, population & morale update (scaled cleanly for 2s/day classic calendar)
+    // Daily economy, population, tax, crime & plague update
     if (daysElapsed > 0) {
       const foodOk = ast.foodProduced >= ast.population;
       const powerOk = ast.powerProduced >= ast.powerConsumed;
-      const targetMorale =
-        (foodOk ? 45 : 15) +
-        (powerOk ? 35 : 10) +
-        (ast.shieldMax > 0 ? 10 : 0) +
-        (ast.buildings.some((b) => b.type === 'hydro_farm' && b.buildProgress >= 1) ? 10 : 0);
+      const hasMed = ast.buildings.some((b) => b.type === 'medical_bay' && b.buildProgress >= 1 && b.enabled);
+      const secPower = ast.buildings
+        .filter((b) => b.type === 'security_hq' && b.buildProgress >= 1 && b.enabled)
+        .reduce((acc, b) => acc + (BUILDINGS[b.type].securityPower ?? 35), 0);
+
+      const taxRate = ast.taxRate ?? 10;
+      const taxMoraleDelta = (10 - taxRate) * 1.4; // 0% -> +14, 20% -> -14
+      const plagueActive = (ast.plagueTimer ?? 0) > 0;
+
+      // Crime rises with high taxes & population, suppressed by Security Centers + Governor
+      const rawCrimeTarget = Math.max(
+        0,
+        (taxRate - 5) * 2.1 + Math.max(0, ast.population - 55) * 0.25 - secPower - agBonus.crimeReduction
+      );
+      const curCrime = ast.crimeLevel ?? 0;
+      const crimeStep = Math.sign(rawCrimeTarget - curCrime) * Math.min(Math.abs(rawCrimeTarget - curCrime), 2.2 * daysElapsed);
+      ast.crimeLevel = Math.max(0, Math.min(100, Number((curCrime + crimeStep).toFixed(1))));
+
+      const targetMorale = Math.max(
+        10,
+        Math.min(
+          100,
+          (foodOk ? 42 : 12) +
+            (powerOk ? 32 : 8) +
+            (ast.shieldMax > 0 ? 8 : 0) +
+            (hasMed ? 8 : 0) +
+            (ast.buildings.some((b) => b.type === 'hydro_farm' && b.buildProgress >= 1) ? 8 : 0) +
+            taxMoraleDelta +
+            agBonus.moraleBonus -
+            ast.crimeLevel * 0.28 -
+            (plagueActive ? 28 : 0)
+        )
+      );
 
       ast.morale = Math.max(
         10,
-        Math.min(100, ast.morale + Math.sign(targetMorale - ast.morale) * Math.min(Math.abs(targetMorale - ast.morale), 1.0 * daysElapsed))
+        Math.min(
+          100,
+          ast.morale +
+            Math.sign(targetMorale - ast.morale) * Math.min(Math.abs(targetMorale - ast.morale), 1.4 * daysElapsed)
+        )
       );
 
-      if (foodOk && ast.population < ast.maxPopulation) {
-        const growth = (0.22 + ast.morale / 360) * daysElapsed;
+      // Population growth / starvation / plague mortality
+      if (plagueActive) {
+        const deathRate = hasMed ? 0.3 : 1.15;
+        ast.population = Math.max(8, Number((ast.population - deathRate * daysElapsed).toFixed(1)));
+      } else if (foodOk && ast.population < ast.maxPopulation) {
+        const growth = (0.24 + ast.morale / 340 + (hasMed ? 0.14 : 0)) * daysElapsed;
         ast.population = Math.min(ast.maxPopulation, Number((ast.population + growth).toFixed(1)));
       } else if (!foodOk && ast.population > 12) {
-        ast.population = Math.max(12, Number((ast.population - 0.35 * daysElapsed).toFixed(1)));
+        ast.population = Math.max(12, Number((ast.population - 0.38 * daysElapsed).toFixed(1)));
+      }
+
+      // High crime riot risk (campaign only)
+      if (!state.isDemoMode && ast.crimeLevel >= 68 && Math.random() < 0.06 * daysElapsed) {
+        const nonHub = ast.buildings.filter((b) => b.type !== 'command_hub' && b.buildProgress >= 1);
+        if (nonHub.length > 0) {
+          const victim = nonHub[Math.floor(Math.random() * nonHub.length)];
+          victim.hp = Math.max(15, victim.hp - Math.round(victim.maxHp * 0.25));
+          if (ownerId === 'player') {
+            pushAlert(
+              state,
+              'warning',
+              `Colony Riot on ${ast.name}!`,
+              `Crime (${Math.round(ast.crimeLevel)}%) sparked unrest, damaging ${BUILDINGS[victim.type].name}. Lower taxes or build a Security Center!`,
+              { asteroidId: ast.id }
+            );
+          }
+        }
       }
 
       // Tax revenue minus building upkeep
       const moraleFactor = 0.5 + ast.morale / 120;
-      const tax = ast.population * 0.22 * moraleFactor;
+      const taxFactor = taxRate / 10;
+      const crimeDrain = 1 - Math.min(0.6, ast.crimeLevel / 140);
+      const tax = ast.population * 0.24 * moraleFactor * taxFactor * crimeDrain * agBonus.taxMult;
       let upkeep = 0;
       for (const b of ast.buildings) {
         if (b.buildProgress >= 1) upkeep += BUILDINGS[b.type].upkeepCredits;
@@ -467,31 +564,236 @@ function updateColonies(
     }
   }
 
-  // Daily advisor upkeep & trade pact dividends for player
+  syncAllFactionOreStocks(state);
+
+  // Daily agent/advisor upkeep & trade pact dividends for player
   if (daysElapsed > 0) {
     let netBonus = 0;
-    for (const adv of state.market.hiredAdvisors) {
-      netBonus -= ADVISORS[adv].upkeepPerDay;
+    const activeAgents = (state.agents ?? []).filter(
+      (a) => a.status === 'stationed' || a.status === 'in_transit' || a.status === 'undercover'
+    );
+    if (activeAgents.length > 0) {
+      for (const ag of activeAgents) netBonus -= ag.upkeepPerDay;
+    } else {
+      for (const adv of state.market.hiredAdvisors) {
+        netBonus -= ADVISORS[adv].upkeepPerDay;
+      }
     }
     for (const fid of AI_FACTION_IDS) {
       const f = state.factions[fid];
-      if (!f.alive) continue;
+      if (!f?.alive) continue;
       if (f.treatyWithPlayer === 'trade') netBonus += 6;
       if (f.treatyWithPlayer === 'alliance') netBonus += 10;
-      if (f.treatyCooldownDays > 0) {
-        f.treatyCooldownDays = Math.max(0, f.treatyCooldownDays - daysElapsed);
-      }
-      if (f.giftCooldownDays > 0) {
-        f.giftCooldownDays = Math.max(0, f.giftCooldownDays - daysElapsed);
-      }
-      if (f.proposalCooldownDays > 0) {
-        f.proposalCooldownDays = Math.max(0, f.proposalCooldownDays - daysElapsed);
-      }
+      if (f.treatyCooldownDays > 0) f.treatyCooldownDays = Math.max(0, f.treatyCooldownDays - daysElapsed);
+      if (f.giftCooldownDays > 0) f.giftCooldownDays = Math.max(0, f.giftCooldownDays - daysElapsed);
+      if (f.proposalCooldownDays > 0) f.proposalCooldownDays = Math.max(0, f.proposalCooldownDays - daysElapsed);
     }
     state.factions.player.credits = Math.max(
       0,
       Number((state.factions.player.credits + netBonus * daysElapsed).toFixed(2))
     );
+  }
+}
+
+function updateAutoShuttles(state: GameState, dt: number): void {
+  const playerCols = getFactionColonies(state, 'player');
+  if (playerCols.length < 2) return;
+
+  const depots = playerCols.filter((c) => c.logisticsRole === 'depot');
+
+  for (const col of playerCols) {
+    if ((col.autoShuttleCooldown ?? 0) > 0) {
+      col.autoShuttleCooldown = Math.max(0, (col.autoShuttleCooldown ?? 0) - dt);
+      continue;
+    }
+    if ((col.stationedShips.freighter ?? 0) <= 0) continue;
+
+    const stored = totalOreInBag(col.oreStock);
+    const shouldExport =
+      (col.logisticsRole === 'exporter' && stored >= 18) ||
+      (col.logisticsRole === 'balanced' && stored >= col.oreCapacity * 0.8);
+    if (!shouldExport) continue;
+
+    // Pick nearest depot (or another player colony with free space)
+    const candidates = (depots.length > 0 ? depots : playerCols)
+      .filter((d) => d.id !== col.id && totalOreInBag(d.oreStock) < d.oreCapacity - 12)
+      .sort((a, b) => Math.hypot(a.x - col.x, a.y - col.y) - Math.hypot(b.x - col.x, b.y - col.y));
+
+    const dest = candidates[0];
+    if (!dest) continue;
+
+    const cap = SHIPS.freighter.cargoCapacity ?? 80;
+    const freeRoom = Math.max(10, Math.floor(dest.oreCapacity - totalOreInBag(dest.oreStock)));
+    let budget = Math.min(cap, freeRoom);
+    const cargo: Partial<OreBag> = {};
+    let loaded = 0;
+
+    // Prioritize highest-value ores first, keeping a small local reserve (6u Fe/Si) on balanced rocks
+    const order = [...ORE_LIST].reverse();
+    for (const ore of order) {
+      if (budget <= 0) break;
+      const keep = col.logisticsRole === 'exporter' ? 0 : ore === 'ferrite' || ore === 'silicate' ? 6 : 0;
+      const avail = Math.max(0, Math.floor((col.oreStock[ore] ?? 0) - keep));
+      const take = Math.min(avail, budget);
+      if (take > 0) {
+        cargo[ore] = take;
+        budget -= take;
+        loaded += take;
+      }
+    }
+
+    if (loaded >= 8) {
+      col.autoShuttleCooldown = 8;
+      dispatchCargoShuttle(state, col.id, dest.id, cargo, 'player', col.id);
+    }
+  }
+}
+
+function updateAgents(state: GameState, dt: number, sounds: SoundCue[]): void {
+  for (const ag of state.agents ?? []) {
+    if (ag.cooldown > 0) {
+      ag.cooldown = Math.max(0, ag.cooldown - dt);
+    }
+    if (ag.status === 'in_transit') {
+      ag.transitTimer = Math.max(0, ag.transitTimer - dt);
+      if (ag.transitTimer === 0) {
+        const dest = state.asteroids.find((a) => a.id === ag.targetAsteroidId);
+        if (!dest || !dest.owner) {
+          const home = getFactionColonies(state, 'player')[0];
+          ag.status = home ? 'stationed' : 'available';
+          ag.asteroidId = home?.id ?? null;
+          ag.targetAsteroidId = null;
+        } else if (dest.owner === 'player') {
+          ag.status = 'stationed';
+          ag.asteroidId = dest.id;
+          ag.targetAsteroidId = null;
+          sounds.push('complete');
+          pushAlert(state, 'info', `Agent Arrived: ${ag.name}`, `${ag.name} is now active on ${dest.name}.`, {
+            asteroidId: dest.id,
+          });
+        } else {
+          ag.status = 'undercover';
+          ag.asteroidId = dest.id;
+          ag.targetAsteroidId = null;
+          dest.scannedByPlayer = true;
+          dest.intelTimer = Math.max(dest.intelTimer, 60);
+          sounds.push('spy');
+          pushAlert(
+            state,
+            'success',
+            `Agent Embedded: ${ag.name}`,
+            `${ag.name} infiltrated ${dest.name} undercover! Live surface telemetry & covert ops unlocked.`,
+            { asteroidId: dest.id }
+          );
+        }
+      }
+    } else if (ag.status === 'undercover' && ag.asteroidId) {
+      const host = state.asteroids.find((a) => a.id === ag.asteroidId);
+      if (!host || !host.owner) {
+        const home = getFactionColonies(state, 'player')[0];
+        ag.status = home ? 'stationed' : 'available';
+        ag.asteroidId = home?.id ?? null;
+      } else if (host.owner === 'player') {
+        ag.status = 'stationed';
+      } else {
+        // Undercover spy continuously streams live intel on the host asteroid!
+        host.scannedByPlayer = true;
+        host.intelTimer = Math.max(host.intelTimer, 20);
+      }
+    } else if (ag.status === 'stationed' && ag.asteroidId) {
+      const host = state.asteroids.find((a) => a.id === ag.asteroidId);
+      if (!host || host.owner !== 'player') {
+        const home = getFactionColonies(state, 'player')[0];
+        ag.status = home ? 'stationed' : 'available';
+        ag.asteroidId = home?.id ?? null;
+      }
+    }
+  }
+}
+
+function updateHazards(state: GameState, dt: number, sounds: SoundCue[]): void {
+  if (state.isDemoMode) return;
+
+  if (state.activeHazard) {
+    state.activeHazard.remainingSeconds = Math.max(0, state.activeHazard.remainingSeconds - dt);
+    if (state.activeHazard.remainingSeconds === 0) {
+      state.activeHazard = null;
+    }
+    return;
+  }
+
+  state.nextHazardTimer = (state.nextHazardTimer ?? 180) - dt;
+  if (state.nextHazardTimer > 0) return;
+
+  state.nextHazardTimer = 180 + Math.random() * 110;
+  const playerCols = getFactionColonies(state, 'player');
+  if (playerCols.length === 0) return;
+
+  const roll = Math.random();
+  if (roll < 0.28) {
+    // Solar Flare
+    state.activeHazard = {
+      kind: 'solar_flare',
+      label: 'SOLAR FLARE — Sensors -45% & Shield Drain',
+      remainingSeconds: 45,
+    };
+    sounds.push('alert');
+    pushAlert(
+      state,
+      'warning',
+      'SECTOR HAZARD: SOLAR FLARE!',
+      'Ionized solar radiation reduced Sensor Array coverage by 45% and is draining planetary shields for 45s.'
+    );
+  } else if (roll < 0.52) {
+    // Meteor Shower on random player colony
+    const victim = playerCols[Math.floor(Math.random() * playerCols.length)];
+    state.activeHazard = {
+      kind: 'meteor_shower',
+      label: `METEOR SHOWER — ${victim.name}`,
+      remainingSeconds: 18,
+      asteroidId: victim.id,
+    };
+    applyColonyDamage(state, victim, 55, 0, 0, 'brak', sounds);
+    pushAlert(
+      state,
+      'warning',
+      `Meteor Shower Over ${victim.name}!`,
+      victim.shieldMax > 0
+        ? `Aegis Shields absorbed the micrometeorite barrage over ${victim.name}.`
+        : `Unshielded micrometeorites struck surface infrastructure on ${victim.name}!`,
+      { asteroidId: victim.id }
+    );
+  } else if (roll < 0.74) {
+    // Colony Bio-Outbreak (cured rapidly by Medical Center!)
+    const victim = playerCols[Math.floor(Math.random() * playerCols.length)];
+    victim.plagueTimer = Math.max(victim.plagueTimer ?? 0, 120);
+    sounds.push('alert');
+    pushAlert(
+      state,
+      'warning',
+      `Medical Outbreak on ${victim.name}!`,
+      'A space-borne pathogen is spreading through habitats. Build a Medical Center (MED) to cure it quickly!',
+      { asteroidId: victim.id }
+    );
+  } else {
+    // Positive event: Rich Mineral Vein Exposed!
+    const lucky = playerCols[Math.floor(Math.random() * playerCols.length)];
+    const rockTile = lucky.tiles.find((t) => t.terrain === 'rock' && !t.buildingId);
+    if (rockTile) {
+      const rareOres: OreType[] = ['titanium', 'beryl', 'helium3', 'tantalum', 'xenoCrystal'];
+      const ore = rareOres[Math.floor(Math.random() * rareOres.length)];
+      rockTile.terrain = 'vein';
+      rockTile.veinOre = ore;
+      lucky.oreDeposits[ore] += 180;
+      sounds.push('complete');
+      pushAlert(
+        state,
+        'success',
+        `New Mineral Vein Exposed: ${lucky.name}!`,
+        `Seismic settling revealed a rich ${ore.toUpperCase()} vein (+180u deposit) on ${lucky.name}.`,
+        { asteroidId: lucky.id }
+      );
+    }
   }
 }
 
@@ -518,12 +820,11 @@ function updateMarket(state: GameState, dt: number, sounds: SoundCue[]): void {
     m.convoyDockedTimer = Math.max(0, m.convoyDockedTimer - dt);
     if (m.convoyDockedTimer === 0) {
       m.convoyTimer = m.convoyCycleDuration;
-      // Rotate market prices when convoy departs
       for (const ore of ORE_LIST) {
-        const def = ORES[ore];
-        const delta = Math.round((Math.random() - 0.48) * (def.maxPrice - def.minPrice) * 0.35);
-        const nextPrice = Math.max(def.minPrice, Math.min(def.maxPrice, m.prices[ore] + delta));
-        m.trends[ore] = nextPrice > m.prices[ore] ? 1 : nextPrice < m.prices[ore] ? -1 : 0;
+        const delta = Math.round((Math.random() - 0.48) * 14);
+        const cur = m.prices[ore] ?? 20;
+        const nextPrice = Math.max(6, Math.min(240, cur + delta));
+        m.trends[ore] = nextPrice > cur ? 1 : nextPrice < cur ? -1 : 0;
         m.prices[ore] = nextPrice;
       }
     }
@@ -556,15 +857,31 @@ function updateMissiles(state: GameState, dt: number, sounds: SoundCue[]): void 
     const dy = target.y - m.y;
     const dist = Math.hypot(dx, dy);
 
-    // Homing update toward drifting target asteroid (no interception in deep space — classic surface defense!)
     if (dist > 1) {
+      const stepDist = m.speed * dt;
       m.vx = (dx / dist) * m.speed;
       m.vy = (dy / dist) * m.speed;
       m.x += m.vx * dt;
       m.y += m.vy * dt;
+      m.distanceTraveled = (m.distanceTraveled ?? 0) + stepDist;
     }
 
-    // Enter terminal atmospheric/surface descent above the Colony Surface!
+    // Fuel exhaustion check for finite-range chassis
+    if (m.maxRange && m.maxRange > 0 && (m.distanceTraveled ?? 0) > m.maxRange + 140) {
+      addEffect(state, {
+        kind: 'explosion',
+        scope: 'sector',
+        x: m.x,
+        y: m.y,
+        color: '#94a3b8',
+        radius: 8,
+        duration: 0.4,
+      });
+      state.missiles.splice(i, 1);
+      continue;
+    }
+
+    // Enter terminal atmospheric/surface descent above the Colony Surface (NO space interception!)
     if (dist <= target.radius + 6) {
       enterSurfaceDescent(state, m, target, sounds);
       state.missiles.splice(i, 1);
@@ -578,7 +895,6 @@ function enterSurfaceDescent(
   target: Asteroid,
   sounds: SoundCue[]
 ): void {
-  // Pick a live surface target tile (prefer non-hub structures first, else Command Hub, else center)
   const nonHub = target.buildings.filter((b) => b.type !== 'command_hub');
   const pool = nonHub.length > 0 ? nonHub : target.buildings;
   const center = (target.gridSize - 1) / 2;
@@ -586,14 +902,19 @@ function enterSurfaceDescent(
   const targetX = pickBld ? pickBld.x : center;
   const targetY = pickBld ? pickBld.y : center;
 
-  // Approach from high orbital slant angle matching incoming sector vector
   const ang = Math.atan2(m.vy, m.vx);
   const offsetR = 2.6 + (state.surfaceMissiles.length % 3) * 0.65;
   const startX = targetX - Math.cos(ang) * offsetR;
   const startY = targetY - Math.sin(ang) * offsetR;
   const startZ = 178 + (state.surfaceMissiles.length % 4) * 14;
   const descentSpeed =
-    m.warhead === 'nuclear' ? 28 : m.warhead === 'cluster' ? 30 : m.warhead === 'emp' ? 32 : 34;
+    m.warhead === 'nuclear' || m.warhead === 'seismic'
+      ? 26
+      : m.warhead === 'cluster'
+        ? 29
+        : m.warhead === 'emp' || m.warhead === 'bio_plague'
+          ? 31
+          : 33;
 
   const alreadyDescendingHere = state.surfaceMissiles.some((sm) => sm.asteroidId === target.id);
 
@@ -601,6 +922,7 @@ function enterSurfaceDescent(
     id: m.id,
     owner: m.owner,
     warhead: m.warhead,
+    chassis: m.chassis,
     asteroidId: target.id,
     x: startX,
     y: startY,
@@ -612,7 +934,7 @@ function enterSurfaceDescent(
     targetY,
     descentSpeed,
     hp: m.hp,
-    maxHp: Math.max(1, WARHEADS[m.warhead].hp),
+    maxHp: Math.max(m.hp, WARHEADS[m.warhead].hp),
   });
 
   if (m.owner === 'player') {
@@ -625,14 +947,13 @@ function enterSurfaceDescent(
       state,
       'danger',
       `WARHEADS DESCENDING ON ${target.name.toUpperCase()}!`,
-      `Incoming ${WARHEADS[m.warhead].name} entered surface airspace! Open Colony Surface to watch Point-Defense Lasers engage.`,
+      `Incoming ${WARHEADS[m.warhead].name} entered surface airspace! Open Colony Surface to watch Point-Defense engage.`,
       { asteroidId: target.id }
     );
   }
 }
 
 function updateSurfaceMissiles(state: GameState, dt: number, sounds: SoundCue[]): void {
-  // 1. Age & prune surface Point-Defense intercept beams
   for (let i = state.surfaceBeams.length - 1; i >= 0; i--) {
     state.surfaceBeams[i].age += dt;
     if (state.surfaceBeams[i].age >= state.surfaceBeams[i].duration) {
@@ -640,7 +961,6 @@ function updateSurfaceMissiles(state: GameState, dt: number, sounds: SoundCue[])
     }
   }
 
-  // 2. Advance departing orbital ships flying off-screen when dispatched
   for (let i = state.departingShips.length - 1; i >= 0; i--) {
     const dep = state.departingShips[i];
     dep.age += dt;
@@ -655,7 +975,6 @@ function updateSurfaceMissiles(state: GameState, dt: number, sounds: SoundCue[])
 
   if (state.surfaceMissiles.length === 0) return;
 
-  // 3. Descend all incoming surface missiles along their angled approach paths
   for (let i = state.surfaceMissiles.length - 1; i >= 0; i--) {
     const sm = state.surfaceMissiles[i];
     const target = state.asteroids.find((a) => a.id === sm.asteroidId);
@@ -675,74 +994,86 @@ function updateSurfaceMissiles(state: GameState, dt: number, sounds: SoundCue[])
     }
   }
 
-  // 4. Operational Surface Point-Defense Lasers fire upward at falling enemy missiles!
+  // Operational Point-Defense Lasers & Heavy Flak Batteries engage descending missiles!
   const asteroidIds = new Set(state.surfaceMissiles.map((m) => m.asteroidId));
   for (const astId of asteroidIds) {
     const target = state.asteroids.find((a) => a.id === astId);
     if (!target || !target.owner || target.empStormTimer > 0) continue;
 
-    const tacticianBonus = target.owner === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
+    const agBonus = getColonyAgentBonuses(state, target);
     const powerRatio =
       target.powerConsumed <= 0
         ? 1
         : target.powerProduced >= target.powerConsumed
           ? 1
           : Math.max(0.35, target.powerProduced / target.powerConsumed);
-    const lasers = target.buildings.filter(
+    const turrets = target.buildings.filter(
       (b) =>
-        b.type === 'defense_laser' &&
+        (b.type === 'defense_laser' || b.type === 'flak_battery') &&
         b.buildProgress >= 1 &&
         b.enabled &&
         b.cooldown <= 0 &&
         b.empDisabledTimer <= 0
     );
 
-    for (const laser of lasers) {
-      // Lock onto the lowest-altitude hostile descending missile inside visible airspace
+    for (const turret of turrets) {
       const candidates = state.surfaceMissiles
         .filter((m) => m.asteroidId === astId && m.owner !== target.owner && m.hp > 0 && m.z > 15 && m.z <= 145)
         .sort((a, b) => a.z - b.z);
       if (candidates.length === 0) break;
 
-      const victim = candidates[0];
-      laser.cooldown = 2.6 / (tacticianBonus * powerRatio);
-      victim.hp -= 1;
+      const isFlak = turret.type === 'flak_battery';
+      const maxTargets = isFlak ? 2 : 1;
+      turret.cooldown = (isFlak ? 1.9 : 2.6) / (agBonus.combatMult * powerRatio);
 
-      state.surfaceBeams.push({
-        asteroidId: astId,
-        fromX: laser.x,
-        fromY: laser.y,
-        fromZ: 18,
-        toX: victim.x,
-        toY: victim.y,
-        toZ: victim.z,
-        color: '#ff5252',
-        age: 0,
-        duration: 0.36,
-      });
-      sounds.push('laser');
+      for (let tIdx = 0; tIdx < Math.min(maxTargets, candidates.length); tIdx++) {
+        const victim = candidates[tIdx];
+        victim.hp -= 1;
 
-      if (victim.hp <= 0) {
-        addEffect(state, {
-          kind: 'explosion',
-          scope: 'colony',
+        state.surfaceBeams.push({
           asteroidId: astId,
-          x: victim.x,
-          y: victim.y,
-          z: victim.z,
-          color: '#f0a830',
-          radius: 1.25,
-          duration: 0.55,
+          fromX: turret.x,
+          fromY: turret.y,
+          fromZ: 18,
+          toX: victim.x,
+          toY: victim.y,
+          toZ: victim.z,
+          color: isFlak ? '#fb923c' : '#ff5252',
+          age: 0,
+          duration: 0.36,
         });
-        sounds.push('explosion');
-        if (target.owner === 'player') {
-          state.stats.missilesIntercepted += 1;
+        sounds.push('laser');
+
+        if (victim.hp <= 0) {
+          addEffect(state, {
+            kind: 'explosion',
+            scope: 'colony',
+            asteroidId: astId,
+            x: victim.x,
+            y: victim.y,
+            z: victim.z,
+            color: '#f0a830',
+            radius: 1.25,
+            duration: 0.55,
+          });
+          addEffect(state, {
+            kind: 'explosion',
+            scope: 'sector',
+            x: target.x + (Math.random() - 0.5) * 14,
+            y: target.y + (Math.random() - 0.5) * 14,
+            color: '#f0a830',
+            radius: 10,
+            duration: 0.4,
+          });
+          sounds.push('explosion');
+          if (target.owner === 'player') {
+            state.stats.missilesIntercepted += 1;
+          }
         }
       }
     }
   }
 
-  // 5. Remove intercepted missiles and detonate any missiles reaching surface altitude (z <= 14)
   for (let i = state.surfaceMissiles.length - 1; i >= 0; i--) {
     const sm = state.surfaceMissiles[i];
     if (sm.hp <= 0) {
@@ -772,7 +1103,7 @@ function resolveSurfaceMissileImpact(
     x: target.x,
     y: target.y,
     color: def.color,
-    radius: m.warhead === 'nuclear' ? target.radius * 2.5 : target.radius * 1.4,
+    radius: m.warhead === 'nuclear' || m.warhead === 'seismic' ? target.radius * 2.4 : target.radius * 1.4,
     duration: m.warhead === 'nuclear' ? 1.15 : 0.65,
   });
 
@@ -784,11 +1115,49 @@ function resolveSurfaceMissileImpact(
     y: m.targetY,
     z: 14,
     color: def.color,
-    radius: m.warhead === 'nuclear' ? 2.4 : 1.5,
+    radius: m.warhead === 'nuclear' || m.warhead === 'seismic' ? 2.4 : 1.5,
     duration: m.warhead === 'nuclear' ? 1.0 : 0.7,
   });
 
   sounds.push(m.warhead === 'nuclear' ? 'nuke' : m.warhead === 'emp' ? 'emp' : 'explosion');
+
+  // Special modular warhead payloads (bypass shield barriers!)
+  if (def.plagueSeconds && def.plagueSeconds > 0 && target.owner) {
+    target.plagueTimer = Math.max(target.plagueTimer ?? 0, def.plagueSeconds);
+    if (target.owner === 'player') {
+      pushAlert(
+        state,
+        'danger',
+        `XENOPHAGE BIO-STRIKE ON ${target.name.toUpperCase()}!`,
+        'Bio-warhead released lethal plague! Build a Medical Center (MED) immediately to cure colonists.',
+        { asteroidId: target.id, autoPauseKind: 'danger' }
+      );
+    }
+  }
+  if (def.unrestSpike && def.unrestSpike > 0 && target.owner) {
+    target.crimeLevel = Math.min(100, (target.crimeLevel ?? 0) + def.unrestSpike);
+    target.morale = Math.max(10, target.morale - 40);
+    if (target.owner === 'player') {
+      pushAlert(
+        state,
+        'warning',
+        `Subverter Psy-Pod Hit ${target.name}!`,
+        'Propaganda broadcasts spiked crime and crushed morale. Build a Security Center (SEC) or lower taxes.',
+        { asteroidId: target.id }
+      );
+    }
+  }
+  if (def.veinDamage && target.owner) {
+    // Seismic Core-Buster fractures mines/drills and halves one rich ore deposit
+    const mines = target.buildings.filter((b) => b.type === 'ore_mine' || b.type === 'deep_drill');
+    for (const mine of mines) {
+      mine.hp = Math.max(10, mine.hp - Math.round(mine.maxHp * 0.55));
+    }
+    const richestOre = [...ORE_LIST].sort((a, b) => target.oreDeposits[b] - target.oreDeposits[a])[0];
+    if (richestOre) {
+      target.oreDeposits[richestOre] = Math.round(target.oreDeposits[richestOre] * 0.6);
+    }
+  }
 
   applyColonyDamage(
     state,
@@ -831,7 +1200,6 @@ function applyColonyDamage(
   }
 
   if (remaining > 0 && target.buildings.length > 0) {
-    // Prefer hitting the targeted building if present, then non-hub buildings, else Command Hub
     const hits = craterCount > 0 ? 2 : 1;
     for (let h = 0; h < hits && remaining > 0 && target.buildings.length > 0; h++) {
       const preferred =
@@ -867,36 +1235,13 @@ function applyColonyDamage(
           }
         }
         if (victim.type === 'command_hub') {
-          // Colony wiped out!
-          const lostOwner = target.owner;
-          target.owner = null;
-          target.buildings = [];
-          for (const t of target.tiles) t.buildingId = null;
-          target.population = 0;
-          target.thrusterTarget = null;
-          target.shipQueue = [];
-          target.missileQueue = [];
-          recomputeColonyStats(target);
-
-          pushAlert(
-            state,
-            lostOwner === 'player' ? 'danger' : 'success',
-            `${target.name} Colony Destroyed!`,
-            `${state.factions[attacker].name} annihilated the Command Hub on ${target.name}.`,
-            {
-              asteroidId: target.id,
-              autoPauseKind: lostOwner === 'player' ? 'danger' : undefined,
-            }
-          );
-          sounds.push('nuke');
-          checkFactionEliminated(state, lostOwner);
+          destroyColony(state, target, attacker, sounds);
           return;
         }
       }
     }
   }
 
-  // Additional craters on empty tiles for nuclear blasts
   if (craterCount > 0) {
     const emptyRock = target.tiles.filter((t) => t.terrain === 'rock' && !t.buildingId);
     for (let c = 0; c < Math.min(craterCount, emptyRock.length); c++) {
@@ -909,9 +1254,44 @@ function applyColonyDamage(
   recomputeColonyStats(target);
 }
 
+function destroyColony(
+  state: GameState,
+  target: Asteroid,
+  attacker: FactionId,
+  sounds: SoundCue[]
+): void {
+  const lostOwner = target.owner;
+  if (!lostOwner) return;
+  target.owner = null;
+  target.buildings = [];
+  for (const t of target.tiles) t.buildingId = null;
+  target.population = 0;
+  target.thrusterTarget = null;
+  target.shipQueue = [];
+  target.missileQueue = [];
+  recomputeColonyStats(target);
+  syncFactionOreStock(state, lostOwner);
+
+  pushAlert(
+    state,
+    lostOwner === 'player' ? 'danger' : 'success',
+    `${target.name} Colony Destroyed!`,
+    `${state.factions[attacker].name} annihilated the Command Hub on ${target.name}.`,
+    {
+      asteroidId: target.id,
+      autoPauseKind: lostOwner === 'player' ? 'danger' : undefined,
+    }
+  );
+  sounds.push('nuke');
+  checkFactionEliminated(state, lostOwner);
+}
+
 function updateFleets(state: GameState, dt: number, sounds: SoundCue[]): void {
   for (let i = state.fleets.length - 1; i >= 0; i--) {
     const f = state.fleets[i];
+    if (f.skirmishCooldown && f.skirmishCooldown > 0) {
+      f.skirmishCooldown = Math.max(0, f.skirmishCooldown - dt);
+    }
     const target = state.asteroids.find((a) => a.id === f.targetAsteroidId);
     if (!target) {
       state.fleets.splice(i, 1);
@@ -934,12 +1314,154 @@ function updateFleets(state: GameState, dt: number, sounds: SoundCue[]): void {
   }
 }
 
+function updateDeepSpaceSkirmishes(state: GameState, _dt: number, sounds: SoundCue[]): void {
+  if (state.fleets.length < 2) return;
+
+  for (let i = 0; i < state.fleets.length; i++) {
+    const a = state.fleets[i];
+    if (a.hp <= 0 || (a.skirmishCooldown ?? 0) > 0) continue;
+    for (let j = i + 1; j < state.fleets.length; j++) {
+      const b = state.fleets[j];
+      if (b.hp <= 0 || a.owner === b.owner || (b.skirmishCooldown ?? 0) > 0) continue;
+
+      const treaty = getFactionTreaty(state, a.owner, b.owner);
+      if (treaty !== 'war' && treaty !== 'hostile') continue;
+
+      const dist = Math.hypot(a.x - b.x, a.y - b.y);
+      if (dist > 28) continue;
+
+      // Cloaked fleets avoid accidental deep-space detection unless very close (<12u)
+      if ((a.cloaked || b.cloaked) && dist > 12) continue;
+
+      const atkA = SHIP_CLASS_LIST.reduce((acc, cls) => acc + (a.ships[cls] ?? 0) * SHIPS[cls].attack, 0);
+      const atkB = SHIP_CLASS_LIST.reduce((acc, cls) => acc + (b.ships[cls] ?? 0) * SHIPS[cls].attack, 0);
+      if (atkA <= 0 && atkB <= 0) continue;
+
+      a.skirmishCooldown = 1.4;
+      b.skirmishCooldown = 1.4;
+      state.stats.deepSpaceSkirmishes = (state.stats.deepSpaceSkirmishes ?? 0) + 1;
+
+      const dmgToB = Math.max(8, Math.round(atkA * 0.45));
+      const dmgToA = Math.max(8, Math.round(atkB * 0.45));
+      b.hp -= dmgToB;
+      a.hp -= dmgToA;
+      applyFleetHullAttrition(a);
+      applyFleetHullAttrition(b);
+
+      addEffect(state, {
+        kind: 'laser',
+        scope: 'sector',
+        x: a.x,
+        y: a.y,
+        tx: b.x,
+        ty: b.y,
+        color: state.factions[a.owner].accent,
+        radius: 6,
+        duration: 0.35,
+      });
+      addEffect(state, {
+        kind: 'laser',
+        scope: 'sector',
+        x: b.x,
+        y: b.y,
+        tx: a.x,
+        ty: a.y,
+        color: state.factions[b.owner].accent,
+        radius: 6,
+        duration: 0.35,
+      });
+      sounds.push('laser');
+
+      if (a.hp <= 0 || totalShipsInBag(a.ships) <= 0) {
+        addEffect(state, { kind: 'explosion', scope: 'sector', x: a.x, y: a.y, color: '#ff8a3d', radius: 14, duration: 0.6 });
+        sounds.push('explosion');
+      }
+      if (b.hp <= 0 || totalShipsInBag(b.ships) <= 0) {
+        addEffect(state, { kind: 'explosion', scope: 'sector', x: b.x, y: b.y, color: '#ff8a3d', radius: 14, duration: 0.6 });
+        sounds.push('explosion');
+      }
+    }
+  }
+
+  for (let i = state.fleets.length - 1; i >= 0; i--) {
+    if (state.fleets[i].hp <= 0 || totalShipsInBag(state.fleets[i].ships) <= 0) {
+      state.fleets.splice(i, 1);
+    }
+  }
+}
+
+function applyFleetHullAttrition(flt: FleetInFlight): void {
+  const maxHp = Math.max(1, flt.maxHp);
+  const targetRatio = Math.max(0, flt.hp / maxHp);
+  const currentShipHp = SHIP_CLASS_LIST.reduce((acc, cls) => acc + (flt.ships[cls] ?? 0) * SHIPS[cls].hp, 0);
+  if (currentShipHp <= flt.hp + 25) return;
+
+  // Destroy lightest escort ships first when hull ratio drops
+  const lossOrder: ShipClass[] = ['scout', 'interceptor', 'bomber', 'assault_pod', 'freighter', 'colony_ship', 'frigate', 'cruiser'];
+  let curHp = currentShipHp;
+  for (const cls of lossOrder) {
+    while ((flt.ships[cls] ?? 0) > 0 && curHp - SHIPS[cls].hp >= maxHp * targetRatio) {
+      flt.ships[cls] -= 1;
+      curHp -= SHIPS[cls].hp;
+    }
+  }
+}
+
 function resolveFleetArrival(
   state: GameState,
   fleet: FleetInFlight,
   target: Asteroid,
   sounds: SoundCue[]
 ): void {
+  // 0. Cargo Shuttle delivery (and optional auto-return!)
+  if (fleet.mission === 'cargo') {
+    if (target.owner === fleet.owner) {
+      let unloaded = 0;
+      if (fleet.cargo) {
+        for (const ore of ORE_LIST) {
+          const amt = fleet.cargo[ore] ?? 0;
+          if (amt > 0) {
+            target.oreStock[ore] = Number((target.oreStock[ore] + amt).toFixed(2));
+            unloaded += amt;
+          }
+        }
+        syncFactionOreStock(state, fleet.owner);
+      }
+      for (const cls of SHIP_CLASS_LIST) {
+        target.stationedShips[cls] = (target.stationedShips[cls] ?? 0) + (fleet.ships[cls] ?? 0);
+      }
+      if (fleet.owner === 'player' && unloaded > 0) {
+        state.stats.oreShuttled = (state.stats.oreShuttled ?? 0) + Math.round(unloaded);
+        sounds.push('complete');
+      }
+
+      // Auto-return empty freighter to its Exporter home rock
+      if (fleet.returnAsteroidId && fleet.returnAsteroidId !== target.id) {
+        const retAst = state.asteroids.find(
+          (a) => a.id === fleet.returnAsteroidId && a.owner === fleet.owner
+        );
+        if (retAst && target.stationedShips.freighter >= fleet.ships.freighter && fleet.ships.freighter > 0) {
+          dispatchFleet(state, target.id, retAst.id, 'reinforce', { freighter: fleet.ships.freighter }, fleet.owner);
+        }
+      }
+      return;
+    }
+    // Destination lost — return to any owned colony
+    const fallback = getFactionColonies(state, fleet.owner)[0];
+    if (fallback) {
+      for (const cls of SHIP_CLASS_LIST) {
+        fallback.stationedShips[cls] += fleet.ships[cls] ?? 0;
+      }
+      if (fleet.cargo) {
+        for (const ore of ORE_LIST) {
+          fallback.oreStock[ore] += fleet.cargo[ore] ?? 0;
+        }
+        syncFactionOreStock(state, fleet.owner);
+      }
+    }
+    return;
+  }
+
   // 1. Scout mission
   if (fleet.mission === 'scout') {
     if (fleet.owner === 'player') {
@@ -964,9 +1486,9 @@ function resolveFleetArrival(
           : `Ore composition mapped. Ready for colonization.`,
         { asteroidId: target.id }
       );
-      // Return scout to nearest player colony if possible
-      const home = state.asteroids.find((a) => a.id === fleet.fromAsteroidId && a.owner === 'player')
-        ?? getFactionColonies(state, 'player')[0];
+      const home =
+        state.asteroids.find((a) => a.id === fleet.fromAsteroidId && a.owner === 'player') ??
+        getFactionColonies(state, 'player')[0];
       if (home) {
         home.stationedShips.scout += fleet.ships.scout;
       }
@@ -978,14 +1500,17 @@ function resolveFleetArrival(
   if (fleet.mission === 'reinforce' && target.owner === fleet.owner) {
     const ongoing = state.battles.find((b) => b.asteroidId === target.id && b.defenderFaction === fleet.owner);
     if (ongoing) {
-      const combatShips: Record<ShipClass, number> = {
-        scout: fleet.ships.scout,
-        colony_ship: 0,
-        interceptor: fleet.ships.interceptor,
-        frigate: fleet.ships.frigate,
-      };
-      target.stationedShips.colony_ship += fleet.ships.colony_ship;
-      spawnBattleShips(state, ongoing, target, fleet.owner, combatShips, false);
+      const combatShips = emptyShipBag();
+      for (const cls of SHIP_CLASS_LIST) {
+        if (cls === 'colony_ship' || cls === 'freighter') {
+          target.stationedShips[cls] += fleet.ships[cls] ?? 0;
+        } else {
+          combatShips[cls] = fleet.ships[cls] ?? 0;
+        }
+      }
+      if (totalShipsInBag(combatShips) > 0) {
+        spawnBattleShips(state, ongoing, target, fleet.owner, combatShips, false);
+      }
       if (fleet.owner === 'player') {
         sounds.push('complete');
         pushAlert(
@@ -999,10 +1524,10 @@ function resolveFleetArrival(
       return;
     }
 
-    for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-      target.stationedShips[cls] += fleet.ships[cls];
+    for (const cls of SHIP_CLASS_LIST) {
+      target.stationedShips[cls] = (target.stationedShips[cls] ?? 0) + (fleet.ships[cls] ?? 0);
     }
-    if (fleet.owner === 'player') {
+    if (fleet.owner === 'player' && !(fleet.ships.freighter > 0 && totalShipsInBag(fleet.ships) === fleet.ships.freighter)) {
       sounds.push('complete');
       pushAlert(state, 'info', `Fleet Docked at ${target.name}`, 'Reinforcements added to colony hangar.', {
         asteroidId: target.id,
@@ -1017,6 +1542,15 @@ function resolveFleetArrival(
       target.owner = fleet.owner;
       target.population = 32;
       target.morale = 76;
+      target.taxRate = 10;
+      target.crimeLevel = 3;
+      target.plagueTimer = 0;
+      target.logisticsRole = 'exporter';
+      // Starter construction kit delivered by Colony Transport
+      target.oreStock.ferrite = Number((target.oreStock.ferrite + 16).toFixed(2));
+      target.oreStock.silicate = Number((target.oreStock.silicate + 12).toFixed(2));
+      target.oreStock.titanium = Number((target.oreStock.titanium + 6).toFixed(2));
+
       if (fleet.owner === 'player') {
         target.scannedByPlayer = true;
         target.intelTimer = 99999;
@@ -1027,12 +1561,12 @@ function resolveFleetArrival(
       placeInitialBuilding(target, 'ore_mine', allocId(state, 'bld'), true);
       recomputeColonyStats(target);
       target.shieldCurrent = target.shieldMax;
+      syncFactionOreStock(state, fleet.owner);
 
-      // Remaining escort ships dock at the new colony
-      target.stationedShips.scout += fleet.ships.scout;
-      target.stationedShips.colony_ship += Math.max(0, fleet.ships.colony_ship - 1);
-      target.stationedShips.interceptor += fleet.ships.interceptor;
-      target.stationedShips.frigate += fleet.ships.frigate;
+      for (const cls of SHIP_CLASS_LIST) {
+        const qty = cls === 'colony_ship' ? Math.max(0, fleet.ships.colony_ship - 1) : fleet.ships[cls] ?? 0;
+        target.stationedShips[cls] = (target.stationedShips[cls] ?? 0) + qty;
+      }
 
       if (fleet.owner === 'player') {
         sounds.push('complete');
@@ -1040,17 +1574,16 @@ function resolveFleetArrival(
           state,
           'success',
           `Colony Established: ${target.name}`,
-          'Command Hub, Solar Array, and Ore Mine deployed!',
+          'Command Hub, Solar Array, and Ore Mine deployed! Role set to Mining Exporter (station a Freighter to auto-haul ore).',
           { asteroidId: target.id }
         );
       }
       return;
     } else if (fleet.owner === 'player') {
-      // Bounce back to origin if already claimed
       const home = getFactionColonies(state, 'player')[0];
       if (home) {
-        for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-          home.stationedShips[cls] += fleet.ships[cls];
+        for (const cls of SHIP_CLASS_LIST) {
+          home.stationedShips[cls] += fleet.ships[cls] ?? 0;
         }
       }
       pushAlert(
@@ -1068,17 +1601,13 @@ function resolveFleetArrival(
   if (target.owner === null) {
     const home = getFactionColonies(state, fleet.owner)[0];
     if (home) {
-      for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-        home.stationedShips[cls] += fleet.ships[cls];
-      }
+      for (const cls of SHIP_CLASS_LIST) home.stationedShips[cls] += fleet.ships[cls] ?? 0;
     }
     return;
   }
 
   if (target.owner === fleet.owner) {
-    for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-      target.stationedShips[cls] += fleet.ships[cls];
-    }
+    for (const cls of SHIP_CLASS_LIST) target.stationedShips[cls] += fleet.ships[cls] ?? 0;
     return;
   }
 
@@ -1097,10 +1626,11 @@ function spawnBattleShips(
   const ringR = isAttacker ? target.gridSize * 0.56 : target.gridSize * 0.24;
   let spawnedIdx = battle.ships.length;
 
-  for (const cls of ['frigate', 'interceptor', 'scout', 'colony_ship'] as ShipClass[]) {
+  const order: ShipClass[] = ['cruiser', 'frigate', 'bomber', 'assault_pod', 'interceptor', 'scout', 'colony_ship', 'freighter'];
+  for (const cls of order) {
     const count = ships[cls] ?? 0;
     for (let i = 0; i < count; i++) {
-      const theta = ((spawnedIdx * 2.39996) + (isAttacker ? 0.3 : 0.5)) % (Math.PI * 2);
+      const theta = (spawnedIdx * 2.39996 + (isAttacker ? 0.3 : 0.5)) % (Math.PI * 2);
       const x = center + Math.cos(theta) * ringR;
       const y = center + Math.sin(theta) * ringR;
       const def = SHIPS[cls];
@@ -1135,11 +1665,8 @@ function startOrJoinBattle(
   let battle = state.battles.find((b) => b.asteroidId === target.id);
 
   if (battle && battle.attackerFaction === fleet.owner) {
-    // Reinforce ongoing assault wave
     spawnBattleShips(state, battle, target, fleet.owner, fleet.ships, true);
-    if (fleet.owner === 'player') {
-      target.intelTimer = Math.max(target.intelTimer, 120);
-    }
+    if (fleet.owner === 'player') target.intelTimer = Math.max(target.intelTimer, 120);
     return;
   }
 
@@ -1157,16 +1684,12 @@ function startOrJoinBattle(
     };
     state.battles.push(battle);
 
-    // Scramble defending garrison into orbit over the colony surface
-    const garrison: Record<ShipClass, number> = {
-      scout: target.stationedShips.scout,
-      colony_ship: 0,
-      interceptor: target.stationedShips.interceptor,
-      frigate: target.stationedShips.frigate,
-    };
-    target.stationedShips.scout = 0;
-    target.stationedShips.interceptor = 0;
-    target.stationedShips.frigate = 0;
+    // Scramble defending warships into combat orbit (keep non-combat freighters/colony ships docked)
+    const garrison = emptyShipBag();
+    for (const cls of ['scout', 'interceptor', 'bomber', 'frigate', 'cruiser', 'assault_pod'] as ShipClass[]) {
+      garrison[cls] = target.stationedShips[cls] ?? 0;
+      target.stationedShips[cls] = 0;
+    }
     spawnBattleShips(state, battle, target, defenderId, garrison, false);
   }
 
@@ -1207,7 +1730,7 @@ function returnBattleShipsToFaction(
   if (!dock) return;
   for (const s of ships) {
     if (s.owner === owner && s.hp > 0) {
-      dock.stationedShips[s.shipClass] += 1;
+      dock.stationedShips[s.shipClass] = (dock.stationedShips[s.shipClass] ?? 0) + 1;
     }
   }
 }
@@ -1219,7 +1742,6 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
     const battle = state.battles[bi];
     const target = state.asteroids.find((a) => a.id === battle.asteroidId);
     if (!target || target.owner === null) {
-      // Colony destroyed mid-battle (e.g. by nuclear missile): return survivors
       returnBattleShipsToFaction(state, battle.ships, battle.attackerFaction);
       returnBattleShipsToFaction(state, battle.ships, battle.defenderFaction);
       state.battles.splice(bi, 1);
@@ -1229,12 +1751,10 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
     battle.elapsedSeconds += dt;
     battle.shieldHitFlash = Math.max(0, battle.shieldHitFlash - dt * 2.4);
 
-    // Keep player intel open while player ships are fighting over an enemy asteroid
     if (battle.attackerFaction === 'player') {
       target.intelTimer = Math.max(target.intelTimer, 40);
     }
 
-    // Age & prune visual laser/plasma beams
     for (let i = battle.beams.length - 1; i >= 0; i--) {
       battle.beams[i].age += dt;
       if (battle.beams[i].age >= battle.beams[i].duration) {
@@ -1244,15 +1764,13 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
 
     const attackers = battle.ships.filter((s) => s.owner === battle.attackerFaction && s.hp > 0);
     const defenders = battle.ships.filter((s) => s.owner === battle.defenderFaction && s.hp > 0);
-    const attackerTactician =
-      battle.attackerFaction === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
-    const defenderTactician =
-      battle.defenderFaction === 'player' && hasAdvisor(state, 'tactician') ? 1.25 : 1.0;
+    const defenderBonus = getColonyAgentBonuses(state, target).combatMult;
+    const attackerBonus = battle.attackerFaction === 'player' && hasAdvisor(state, 'tactician') ? 1.2 : 1.0;
 
     const center = (target.gridSize - 1) / 2;
     let playedLaserSound = false;
 
-    // 1. Move ships in smooth orbital dogfight arcs over the isometric colony surface
+    // 1. Move ships in smooth orbital dogfight arcs
     for (const ship of battle.ships) {
       if (ship.hp <= 0) continue;
       const isAtk = ship.owner === battle.attackerFaction;
@@ -1263,7 +1781,6 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       let orbitRadius = isAtk ? 2.1 : 1.4;
 
       if (foes.length > 0) {
-        // Pick nearest enemy ship to dogfight
         let nearest = foes[0];
         let bestD = Infinity;
         for (const f of foes) {
@@ -1277,9 +1794,11 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
         goalY = nearest.y;
         orbitRadius = 1.35;
       } else if (isAtk && target.buildings.length > 0) {
-        const laser = target.buildings.find((b) => b.type === 'defense_laser' && b.buildProgress >= 1);
+        const turret = target.buildings.find(
+          (b) => (b.type === 'defense_laser' || b.type === 'flak_battery') && b.buildProgress >= 1
+        );
         const hub = target.buildings.find((b) => b.type === 'command_hub');
-        const bldTarget = laser ?? target.buildings.find((b) => b.type === 'shield_gen') ?? hub ?? target.buildings[0];
+        const bldTarget = turret ?? target.buildings.find((b) => b.type === 'shield_gen') ?? hub ?? target.buildings[0];
         goalX = bldTarget.x;
         goalY = bldTarget.y;
         orbitRadius = 1.6;
@@ -1290,7 +1809,6 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       const dist = Math.max(0.05, Math.hypot(dx, dy));
       const nx = dx / dist;
       const ny = dy / dist;
-      // Tangent orbital vector so ships swoop around targets rather than stacking
       const dir = ship.orbitSeed >= 0 ? 1 : -1;
       const tx = -ny * dir;
       const ty = nx * dir;
@@ -1301,9 +1819,13 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
           ? 2.1
           : ship.shipClass === 'interceptor'
             ? 1.75
-            : ship.shipClass === 'frigate'
-              ? 1.05
-              : 0.95;
+            : ship.shipClass === 'bomber' || ship.shipClass === 'assault_pod'
+              ? 1.25
+              : ship.shipClass === 'frigate'
+                ? 1.05
+                : ship.shipClass === 'cruiser'
+                  ? 0.82
+                  : 0.95;
 
       const desiredVx = (nx * radialPull + tx * 0.85) * shipSpeed;
       const desiredVy = (ny * radialPull + ty * 0.85) * shipSpeed;
@@ -1313,12 +1835,10 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       ship.x += ship.vx * dt;
       ship.y += ship.vy * dt;
 
-      // Smoothly descend from high orbital station-keeping (z=92/114) down to combat altitude (z=54)
       const curZ = ship.z ?? 54;
       const goalZ = ship.targetZ ?? 54;
       ship.z = curZ + (goalZ - curZ) * Math.min(1, dt * 1.65);
 
-      // Keep ships neatly within visible orbit around the asteroid grid
       const boundMin = -1.2;
       const boundMax = target.gridSize + 0.2;
       ship.x = Math.max(boundMin, Math.min(boundMax, ship.x));
@@ -1329,21 +1849,22 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       ship.fireCooldown = Math.max(0, ship.fireCooldown - dt);
       if (ship.fireCooldown > 0) continue;
 
+      const def = SHIPS[ship.shipClass];
       const baseFireDelay =
-        ship.shipClass === 'frigate' ? 2.7 : ship.shipClass === 'interceptor' ? 2.1 : 2.6;
-      const baseDmg =
-        ship.shipClass === 'frigate'
-          ? 30
-          : ship.shipClass === 'interceptor'
-            ? 13
-            : ship.shipClass === 'colony_ship'
-              ? 5
-              : 6;
-      const dmg = Math.round(baseDmg * (isAtk ? attackerTactician : defenderTactician));
+        ship.shipClass === 'cruiser'
+          ? 2.8
+          : ship.shipClass === 'frigate'
+            ? 2.6
+            : ship.shipClass === 'bomber'
+              ? 2.5
+              : ship.shipClass === 'interceptor'
+                ? 2.0
+                : 2.5;
+      const baseDmg = Math.max(5, Math.round(def.attack * 0.46));
+      const dmg = Math.round(baseDmg * (isAtk ? attackerBonus : defenderBonus));
       const beamColor = state.factions[ship.owner].accent || state.factions[ship.owner].color;
 
       if (foes.length > 0) {
-        // Dogfight nearest enemy ship
         let victim = foes[0];
         let bestD = Infinity;
         for (const f of foes) {
@@ -1356,7 +1877,9 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
         }
         if (victim && victim.hp > 0) {
           ship.fireCooldown = baseFireDelay;
-          victim.hp -= dmg;
+          // Bombers are less accurate in ship-to-ship dogfights
+          const airDmg = ship.shipClass === 'bomber' ? Math.round(dmg * 0.65) : dmg;
+          victim.hp -= airDmg;
           battle.beams.push({
             fromX: ship.x,
             fromY: ship.y,
@@ -1381,16 +1904,15 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
               y: victim.y,
               z: victim.z ?? 54,
               color: '#ff8a3d',
-              radius: victim.shipClass === 'frigate' ? 1.8 : 1.15,
+              radius: victim.shipClass === 'cruiser' ? 2.2 : victim.shipClass === 'frigate' ? 1.8 : 1.15,
               duration: 0.65,
             });
             sounds.push('explosion');
           }
         }
       } else if (isAtk && target.buildings.length > 0) {
-        // Air-to-ground strafing run against lasers -> shield gen -> command hub
         const targetBld =
-          target.buildings.find((b) => b.type === 'defense_laser' && b.buildProgress >= 1) ??
+          target.buildings.find((b) => (b.type === 'defense_laser' || b.type === 'flak_battery') && b.buildProgress >= 1) ??
           target.buildings.find((b) => b.type === 'shield_gen' && b.buildProgress >= 1) ??
           target.buildings.find((b) => b.type === 'command_hub') ??
           target.buildings[0];
@@ -1413,7 +1935,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
             playedLaserSound = true;
           }
 
-          let remainingDmg = dmg;
+          let remainingDmg = Math.round(dmg * (def.antiSurfaceBonus ?? 1.0));
           if (target.shieldCurrent > 0) {
             const absorbed = Math.min(target.shieldCurrent, remainingDmg);
             target.shieldCurrent = Math.max(0, Math.round(target.shieldCurrent - absorbed));
@@ -1421,9 +1943,8 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
             battle.shieldHitFlash = 1.0;
           }
           if (remainingDmg > 0) {
-            // Avoid outright vaporizing Command Hub during fleet boarding — capture happens below 62% HP!
             if (targetBld.type === 'command_hub') {
-              targetBld.hp = Math.max(Math.round(targetBld.maxHp * 0.4), targetBld.hp - remainingDmg);
+              targetBld.hp = Math.max(Math.round(targetBld.maxHp * 0.35), targetBld.hp - remainingDmg);
             } else {
               targetBld.hp -= remainingDmg;
               if (targetBld.hp <= 0) {
@@ -1451,7 +1972,7 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       }
     }
 
-    // 3. Surface Point-Defense Lasers fire upward at orbiting attackers!
+    // 3. Surface Point-Defense Lasers & Flak Batteries fire upward at orbiting attackers!
     if (attackers.length > 0 && target.empStormTimer <= 0) {
       const powerRatio =
         target.powerConsumed <= 0
@@ -1459,73 +1980,69 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
           : target.powerProduced >= target.powerConsumed
             ? 1
             : Math.max(0.25, target.powerProduced / target.powerConsumed);
-      const activeLasers = target.buildings.filter(
+      const activeTurrets = target.buildings.filter(
         (b) =>
-          b.type === 'defense_laser' &&
+          (b.type === 'defense_laser' || b.type === 'flak_battery') &&
           b.buildProgress >= 1 &&
           b.enabled &&
           b.cooldown <= 0 &&
           b.empDisabledTimer <= 0
       );
-      for (const laser of activeLasers) {
+      for (const turret of activeTurrets) {
         const liveAtk = battle.ships.filter((s) => s.owner === battle.attackerFaction && s.hp > 0);
         if (liveAtk.length === 0) break;
-        let victim = liveAtk[0];
-        let bestD = Infinity;
-        for (const a of liveAtk) {
-          const d = Math.hypot(a.x - laser.x, a.y - laser.y);
-          if (d < bestD) {
-            bestD = d;
-            victim = a;
-          }
-        }
-        laser.cooldown = 3.2 / (defenderTactician * Math.max(0.4, powerRatio));
-        victim.hp -= Math.round(22 * defenderTactician);
-        battle.beams.push({
-          fromX: laser.x,
-          fromY: laser.y,
-          fromZ: 18,
-          toX: victim.x,
-          toY: victim.y,
-          toZ: victim.z ?? 54,
-          color: '#ff5252',
-          age: 0,
-          duration: 0.34,
-        });
-        if (!playedLaserSound) {
-          sounds.push('laser');
-          playedLaserSound = true;
-        }
-        if (victim.hp <= 0) {
-          addEffect(state, {
-            kind: 'explosion',
-            scope: 'colony',
-            asteroidId: target.id,
-            x: victim.x,
-            y: victim.y,
-            z: victim.z ?? 54,
-            color: '#f0a830',
-            radius: victim.shipClass === 'frigate' ? 1.8 : 1.15,
-            duration: 0.65,
+        const isFlak = turret.type === 'flak_battery';
+        liveAtk.sort((a, b) => Math.hypot(a.x - turret.x, a.y - turret.y) - Math.hypot(b.x - turret.x, b.y - turret.y));
+        turret.cooldown = (isFlak ? 2.4 : 3.2) / (defenderBonus * Math.max(0.4, powerRatio));
+
+        const hits = isFlak ? Math.min(2, liveAtk.length) : 1;
+        for (let k = 0; k < hits; k++) {
+          const victim = liveAtk[k];
+          victim.hp -= Math.round((isFlak ? 20 : 22) * defenderBonus);
+          battle.beams.push({
+            fromX: turret.x,
+            fromY: turret.y,
+            fromZ: 18,
+            toX: victim.x,
+            toY: victim.y,
+            toZ: victim.z ?? 54,
+            color: isFlak ? '#fb923c' : '#ff5252',
+            age: 0,
+            duration: 0.34,
           });
-          sounds.push('explosion');
+          if (!playedLaserSound) {
+            sounds.push('laser');
+            playedLaserSound = true;
+          }
+          if (victim.hp <= 0) {
+            addEffect(state, {
+              kind: 'explosion',
+              scope: 'colony',
+              asteroidId: target.id,
+              x: victim.x,
+              y: victim.y,
+              z: victim.z ?? 54,
+              color: '#f0a830',
+              radius: victim.shipClass === 'cruiser' ? 2.2 : victim.shipClass === 'frigate' ? 1.8 : 1.15,
+              duration: 0.65,
+            });
+            sounds.push('explosion');
+          }
         }
       }
     }
 
-    // Prune destroyed ships
     battle.ships = battle.ships.filter((s) => s.hp > 0);
 
     const remainingAttackers = battle.ships.filter((s) => s.owner === battle.attackerFaction);
     const remainingDefenders = battle.ships.filter((s) => s.owner === battle.defenderFaction);
-    const remainingLasers = target.buildings.filter(
-      (b) => b.type === 'defense_laser' && b.buildProgress >= 1 && b.enabled
+    const remainingTurrets = target.buildings.filter(
+      (b) => (b.type === 'defense_laser' || b.type === 'flak_battery') && b.buildProgress >= 1 && b.enabled
     );
     const hub = target.buildings.find((b) => b.type === 'command_hub');
 
-    // 4. Check Battle End Conditions
+    // 4. Battle End Conditions
     if (remainingAttackers.length === 0) {
-      // Defenders held the asteroid!
       returnBattleShipsToFaction(state, remainingDefenders, battle.defenderFaction, target);
       state.battles.splice(bi, 1);
 
@@ -1544,19 +2061,43 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
 
     const defensesBroken =
       remainingDefenders.length === 0 &&
-      remainingLasers.length === 0 &&
+      remainingTurrets.length === 0 &&
       target.shieldCurrent <= 0 &&
       (!hub || hub.hp <= hub.maxHp * 0.62 || battle.elapsedSeconds >= 18);
 
     if (defensesBroken) {
-      // Attackers overwhelmed defenses & boarded Command Hub — Colony Captured Intact!
+      const hasBarracks = target.buildings.some(
+        (b) => b.type === 'troop_barracks' && b.buildProgress >= 1 && b.enabled
+      );
+      const hasMarines = remainingAttackers.some((s) => s.shipClass === 'assault_pod');
+      const canCaptureIntact = hasMarines || !hasBarracks;
+
+      if (!canCaptureIntact) {
+        // Fortified by Marine Barracks without Assault Pods -> orbital victory destroys colony instead of capturing!
+        returnBattleShipsToFaction(state, remainingAttackers, battle.attackerFaction);
+        state.battles.splice(bi, 1);
+        destroyColony(state, target, battle.attackerFaction, sounds);
+        if (battle.attackerFaction === 'player') {
+          pushAlert(
+            state,
+            'warning',
+            `${target.name} Razed (No Marines)`,
+            'Enemy Marine Barracks prevented boarding — bring Marine Assault Pods (MAR) to capture fortified colonies intact!',
+            { asteroidId: target.id }
+          );
+        }
+        continue;
+      }
+
       const prevOwner = battle.defenderFaction;
       target.owner = battle.attackerFaction;
       target.shieldCurrent = 0;
       target.morale = 48;
+      target.crimeLevel = 18;
       target.thrusterTarget = null;
       target.shipQueue = [];
       target.missileQueue = [];
+      target.logisticsRole = 'exporter';
       returnBattleShipsToFaction(state, remainingAttackers, battle.attackerFaction, target);
 
       if (battle.attackerFaction === 'player') {
@@ -1565,6 +2106,8 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
         state.stats.enemyColoniesCaptured += 1;
       }
       recomputeColonyStats(target);
+      syncFactionOreStock(state, prevOwner);
+      syncFactionOreStock(state, battle.attackerFaction);
       state.battles.splice(bi, 1);
 
       addEffect(state, {
@@ -1578,16 +2121,26 @@ function updateBattles(state: GameState, dt: number, sounds: SoundCue[]): void {
       });
       sounds.push(battle.attackerFaction === 'player' ? 'complete' : 'explosion');
 
-      pushAlert(
-        state,
-        battle.attackerFaction === 'player' ? 'success' : 'danger',
-        `${target.name} Captured!`,
-        `${state.factions[battle.attackerFaction].name} forces overwhelmed ${state.factions[prevOwner].name} defenses and seized ${target.name}!`,
-        {
-          asteroidId: target.id,
-          autoPauseKind: prevOwner === 'player' ? 'danger' : undefined,
-        }
-      );
+      if (battle.attackerFaction === 'player' || prevOwner === 'player') {
+        pushAlert(
+          state,
+          battle.attackerFaction === 'player' ? 'success' : 'danger',
+          `${target.name} Captured!`,
+          `${state.factions[battle.attackerFaction].name} forces overwhelmed ${state.factions[prevOwner].name} defenses and seized ${target.name}!`,
+          {
+            asteroidId: target.id,
+            autoPauseKind: prevOwner === 'player' ? 'danger' : undefined,
+          }
+        );
+      } else {
+        pushAlert(
+          state,
+          'info',
+          `Sector News: ${target.name} Falls`,
+          `${state.factions[battle.attackerFaction].name} captured ${target.name} from ${state.factions[prevOwner].name}!`,
+          { asteroidId: target.id }
+        );
+      }
       checkFactionEliminated(state, prevOwner);
     }
   }
@@ -1619,7 +2172,7 @@ function updateAIFactions(
 
   for (const fid of AI_FACTION_IDS) {
     const f = state.factions[fid];
-    if (!f.alive) continue;
+    if (!f || !f.alive) continue;
 
     const colonies = getFactionColonies(state, fid);
     if (colonies.length === 0) {
@@ -1627,33 +2180,48 @@ function updateAIFactions(
       continue;
     }
 
-    // Periodic ore liquidation for AI so it stays economically active
+    // Periodic ore liquidation on AI colonies so AI stays solvent
     if (daysElapsed > 0) {
-      for (const ore of ORE_LIST) {
-        if (f.oreStock[ore] > 35) {
-          const sellAmt = Math.floor(f.oreStock[ore] - 25);
-          f.oreStock[ore] -= sellAmt;
-          f.credits += Math.round(sellAmt * state.market.prices[ore] * 0.85);
+      for (const col of colonies) {
+        for (const ore of ORE_LIST) {
+          if ((col.oreStock[ore] ?? 0) > 36) {
+            const sellAmt = Math.floor(col.oreStock[ore] - 24);
+            col.oreStock[ore] -= sellAmt;
+            f.credits += Math.round(sellAmt * state.market.prices[ore] * 0.85);
+          }
         }
       }
-      // Subtle relation drift by personality
+      syncFactionOreStock(state, fid);
+
       if (f.personality === 'raider' && f.treatyWithPlayer !== 'alliance' && f.treatyWithPlayer !== 'non_aggression') {
-        f.relationToPlayer = Math.max(-100, f.relationToPlayer - 0.15 * diffAggro * daysElapsed);
+        setFactionRelation(state, 'player', fid, -0.15 * diffAggro * daysElapsed);
       } else if (f.personality === 'mercantile' && f.treatyWithPlayer !== 'war') {
-        f.relationToPlayer = Math.min(100, f.relationToPlayer + 0.08 * daysElapsed);
+        setFactionRelation(state, 'player', fid, 0.08 * daysElapsed);
       }
     }
 
     f.aiActionTimer -= dt;
     if (f.aiActionTimer > 0) continue;
-    f.aiActionTimer = (28 + Math.random() * 18) / diffAggro;
+    f.aiActionTimer = (48 + Math.random() * 32) / diffAggro;
 
     const primary = colonies[Math.floor(Math.random() * colonies.length)];
 
     // 1. Unlock a blueprint if rich
-    const desiredBps: BlueprintId[] = ['fusion_reactor', 'ore_refinery', 'shield_gen', 'emp_warhead', 'frigate_hull'];
+    const desiredBps: BlueprintId[] = [
+      'fusion_reactor',
+      'ore_refinery',
+      'shield_gen',
+      'sensor_array',
+      'emp_warhead',
+      'frigate_hull',
+      'bomber_hull',
+      'troop_barracks',
+      'flak_battery',
+      'cruiser_hull',
+      'heavy_chassis',
+    ];
     for (const bp of desiredBps) {
-      if (!f.blueprints.includes(bp) && f.credits > BLUEPRINTS[bp].costCredits + 500) {
+      if (!f.blueprints.includes(bp) && f.credits > BLUEPRINTS[bp].costCredits + 550) {
         f.credits -= BLUEPRINTS[bp].costCredits;
         f.blueprints.push(bp);
         break;
@@ -1665,25 +2233,38 @@ function updateAIFactions(
 
     // 3. Produce ships & missiles
     const wantColonyShip =
-      colonies.length < (f.personality === 'hive' ? 5 : 3) &&
+      colonies.length < (f.personality === 'hive' ? 6 : 4) &&
       primary.stationedShips.colony_ship === 0 &&
       primary.shipQueue.length === 0;
 
     if (wantColonyShip) {
       queueShip(state, primary.id, 'colony_ship', fid);
     } else if (primary.shipQueue.length < 2 && f.credits > 420) {
-      const cls: ShipClass =
-        f.blueprints.includes('frigate_hull') && Math.random() < 0.45 ? 'frigate' : 'interceptor';
+      let cls: ShipClass = 'interceptor';
+      const hasBarracks = primary.buildings.some((b) => b.type === 'troop_barracks' && b.buildProgress >= 1);
+      if (hasBarracks && primary.stationedShips.assault_pod < 1 && Math.random() < 0.35) {
+        cls = 'assault_pod';
+      } else if (f.blueprints.includes('cruiser_hull') && Math.random() < 0.25) {
+        cls = 'cruiser';
+      } else if (f.blueprints.includes('frigate_hull') && Math.random() < 0.4) {
+        cls = 'frigate';
+      } else if (f.blueprints.includes('bomber_hull') && Math.random() < 0.35) {
+        cls = 'bomber';
+      }
       queueShip(state, primary.id, cls, fid);
     }
 
-    if (primary.missileQueue.length < 2 && f.credits > 350) {
-      const warhead: WarheadType =
-        f.blueprints.includes('emp_warhead') && Math.random() < 0.35
-          ? 'emp'
-          : f.blueprints.includes('cluster_warhead') && Math.random() < 0.35
-            ? 'cluster'
-            : 'standard';
+    if (primary.missileQueue.length < 2 && f.credits > 360) {
+      let warhead: WarheadType = 'standard';
+      if (f.personality === 'xenobio' && f.blueprints.includes('bio_warhead') && Math.random() < 0.4) {
+        warhead = 'bio_plague';
+      } else if (f.personality === 'industrial' && f.blueprints.includes('seismic_warhead') && Math.random() < 0.4) {
+        warhead = 'seismic';
+      } else if (f.blueprints.includes('emp_warhead') && Math.random() < 0.35) {
+        warhead = 'emp';
+      } else if (f.blueprints.includes('cluster_warhead') && Math.random() < 0.35) {
+        warhead = 'cluster';
+      }
       queueMissile(state, primary.id, warhead, fid);
     }
 
@@ -1704,19 +2285,85 @@ function updateAIFactions(
       }
     }
 
-    // 5. Diplomatic initiatives & hostilities
+    // 5. AI-vs-AI Diplomacy & Wars (living sector politics!)
+    const otherAis = AI_FACTION_IDS.filter((other) => other !== fid && state.factions[other]?.alive);
+    if (otherAis.length > 0 && state.stardateDay > 16 && Math.random() < 0.25) {
+      const peer = otherAis[Math.floor(Math.random() * otherAis.length)];
+      const rel = getFactionRelation(state, fid, peer);
+      const treaty = getFactionTreaty(state, fid, peer);
+
+      if (treaty !== 'war' && rel <= -35 && (f.personality === 'raider' || f.personality === 'industrial' || Math.random() < 0.35)) {
+        setFactionTreaty(state, fid, peer, 'war');
+        pushAlert(
+          state,
+          'info',
+          `Sector News: Alien War!`,
+          `${f.name} declared war on ${state.factions[peer].name}!`,
+          { factionId: fid }
+        );
+      } else if (treaty === 'neutral' && rel >= 20 && Math.random() < 0.3) {
+        setFactionTreaty(state, fid, peer, 'trade');
+        pushAlert(
+          state,
+          'info',
+          `Sector News: Alien Trade Pact`,
+          `${f.name} and ${state.factions[peer].name} signed a Trade Pact.`,
+          { factionId: fid }
+        );
+      } else if (treaty === 'war') {
+        const peerCols = getFactionColonies(state, peer);
+        if (peerCols.length > 0) {
+          const target = peerCols.sort(
+            (a, b) => Math.hypot(a.x - primary.x, a.y - primary.y) - Math.hypot(b.x - primary.x, b.y - primary.y)
+          )[0];
+          const availWh = WARHEAD_LIST.find((w) => (primary.missiles[w] ?? 0) > 0);
+          if (availWh && Math.random() < 0.45) {
+            const chassis: MissileChassis = f.blueprints.includes('heavy_chassis') ? 'long_range' : 'standard';
+            launchMissile(state, primary.id, target.id, availWh, fid, chassis);
+          }
+          const strikeCount =
+            primary.stationedShips.interceptor +
+            primary.stationedShips.bomber * 2 +
+            primary.stationedShips.frigate * 2 +
+            primary.stationedShips.cruiser * 4;
+          if (strikeCount >= 4 && Math.random() < 0.4) {
+            dispatchFleet(
+              state,
+              primary.id,
+              target.id,
+              'attack',
+              {
+                interceptor: Math.max(0, primary.stationedShips.interceptor - 1),
+                bomber: primary.stationedShips.bomber,
+                frigate: primary.stationedShips.frigate,
+                cruiser: primary.stationedShips.cruiser,
+                assault_pod: primary.stationedShips.assault_pod,
+              },
+              fid
+            );
+          }
+        }
+      }
+    }
+
+    // 6. Player Diplomacy & Hostilities
     const playerColonies = getFactionColonies(state, 'player');
     if (playerColonies.length === 0) continue;
 
     if (f.treatyWithPlayer !== 'war' && f.treatyCooldownDays <= 0) {
-      if (f.personality === 'mercantile' && f.treatyWithPlayer === 'neutral' && f.relationToPlayer >= 10 && Math.random() < 0.35) {
+      if (
+        (f.personality === 'mercantile' || f.personality === 'xenobio') &&
+        f.treatyWithPlayer === 'neutral' &&
+        f.relationToPlayer >= 10 &&
+        Math.random() < 0.35
+      ) {
         f.treatyCooldownDays = 55;
         state.diplomaticInbox.unshift({
           id: allocId(state, 'msg'),
           from: fid,
           day: state.stardateDay,
           kind: 'offer_trade',
-          text: `${f.name} proposes a formal Trade Pact. Mutual tariffs drop and credits flow freely.`,
+          text: `${f.name} proposes a formal Trade Pact. Mutual tariffs drop and alien tech exchange opens.`,
           resolved: false,
         });
         sounds.push('hail');
@@ -1728,8 +2375,8 @@ function updateAIFactions(
         (f.personality === 'raider' || (f.personality === 'hive' && f.relationToPlayer < -20)) &&
         f.treatyWithPlayer !== 'alliance' &&
         f.treatyWithPlayer !== 'non_aggression' &&
-        state.stardateDay > 12 &&
-        Math.random() < 0.28 * diffAggro
+        state.stardateDay > 14 &&
+        Math.random() < 0.25 * diffAggro
       ) {
         f.treatyCooldownDays = 48;
         const amt = 260 + Math.round(state.stardateDay * 3);
@@ -1748,7 +2395,7 @@ function updateAIFactions(
           autoPauseKind: 'diplomacy',
         });
       } else if (f.relationToPlayer <= -50 && Math.random() < 0.35 * diffAggro) {
-        f.treatyWithPlayer = 'war';
+        setFactionTreaty(state, 'player', fid, 'war');
         state.diplomaticInbox.unshift({
           id: allocId(state, 'msg'),
           from: fid,
@@ -1758,15 +2405,15 @@ function updateAIFactions(
           resolved: true,
         });
         sounds.push('alert');
-        pushAlert(state, 'danger', `${f.name} Declared War!`, 'Prepare colony shields and point-defense lasers!', {
+        pushAlert(state, 'danger', `${f.name} Declared War!`, 'Prepare colony shields, sensors, and point-defense!', {
           factionId: fid,
           autoPauseKind: 'danger',
         });
       }
     }
 
-    // 6. Vexari shadow espionage against player
-    f.spyCooldown -= dt * 4;
+    // 7. Vexari shadow espionage against player
+    f.spyCooldown -= dt * 3;
     if (
       f.personality === 'shadow' &&
       f.spyCooldown <= 0 &&
@@ -1774,48 +2421,56 @@ function updateAIFactions(
       state.stardateDay > 20 &&
       Math.random() < 0.22 * diffAggro
     ) {
-      f.spyCooldown = 140;
+      f.spyCooldown = 200;
       const target = playerColonies[Math.floor(Math.random() * playerColonies.length)];
-      const hasCounter = target.buildings.some((b) => b.type === 'spy_uplink' && b.buildProgress >= 1 && b.enabled);
-      if (hasCounter && Math.random() < 0.55) {
+      const hasCounter =
+        target.buildings.some((b) => (b.type === 'spy_uplink' || b.type === 'security_hq') && b.buildProgress >= 1 && b.enabled);
+      if (hasCounter && Math.random() < 0.6) {
         pushAlert(
           state,
           'success',
           'Enemy Spy Thwarted!',
-          `Your Intel Array on ${target.name} neutralized a covert ${f.name} infiltrator.`,
+          `Counter-intel on ${target.name} neutralized a covert ${f.name} infiltrator.`,
           { asteroidId: target.id, factionId: fid }
         );
       } else {
-        target.empStormTimer = Math.max(target.empStormTimer, 24);
+        target.empStormTimer = Math.max(target.empStormTimer, 36);
         target.shieldCurrent = Math.round(target.shieldCurrent * 0.4);
         sounds.push('alert');
         pushAlert(
           state,
           'warning',
           'Covert Sabotage Detected!',
-          `Suspected ${f.name} agents disrupted power & shields on ${target.name} for 24s.`,
+          `Suspected ${f.name} agents disrupted power & shields on ${target.name} for 36s.`,
           { asteroidId: target.id, factionId: fid }
         );
       }
     }
 
-    // 7. Military strikes when at war
+    // 8. Military strikes against player when at war
     if (f.treatyWithPlayer === 'war') {
       const target = playerColonies
         .slice()
         .sort((a, b) => Math.hypot(a.x - primary.x, a.y - primary.y) - Math.hypot(b.x - primary.x, b.y - primary.y))[0];
 
-      // Launch missile if stockpiled
-      const availableWarhead = (['emp', 'cluster', 'standard'] as WarheadType[]).find(
-        (w) => primary.missiles[w] > 0
+      const availableWarhead = (['emp', 'bio_plague', 'seismic', 'cluster', 'standard'] as WarheadType[]).find(
+        (w) => (primary.missiles[w] ?? 0) > 0
       );
       if (availableWarhead && Math.random() < 0.55 * diffAggro) {
-        const res = launchMissile(state, primary.id, target.id, availableWarhead, fid);
+        const chassis: MissileChassis = f.blueprints.includes('stealth_chassis')
+          ? 'stealth'
+          : f.blueprints.includes('heavy_chassis')
+            ? 'long_range'
+            : 'standard';
+        const res = launchMissile(state, primary.id, target.id, availableWarhead, fid, chassis);
         if (res.ok) sounds.push('alert');
       }
 
-      // Launch attack fleet if enough strike ships
-      const strikeCount = primary.stationedShips.interceptor + primary.stationedShips.frigate * 2;
+      const strikeCount =
+        primary.stationedShips.interceptor +
+        primary.stationedShips.bomber * 2 +
+        primary.stationedShips.frigate * 2 +
+        primary.stationedShips.cruiser * 4;
       if (strikeCount >= 4 && Math.random() < 0.45 * diffAggro) {
         const res = dispatchFleet(
           state,
@@ -1824,14 +2479,16 @@ function updateAIFactions(
           'attack',
           {
             interceptor: Math.max(0, primary.stationedShips.interceptor - 1),
+            bomber: primary.stationedShips.bomber,
             frigate: primary.stationedShips.frigate,
+            cruiser: primary.stationedShips.cruiser,
+            assault_pod: primary.stationedShips.assault_pod,
           },
           fid
         );
         if (res.ok) sounds.push('alert');
       }
 
-      // Offer peace occasionally if losing badly
       if (colonies.length === 1 && playerColonies.length >= 3 && f.treatyCooldownDays <= 0 && Math.random() < 0.2) {
         f.treatyCooldownDays = 60;
         state.diplomaticInbox.unshift({
@@ -1860,12 +2517,20 @@ function aiBuildOnColony(state: GameState, ast: Asteroid, fid: FactionId): void 
     desired = f.blueprints.includes('fusion_reactor') ? 'fusion_reactor' : 'solar_array';
   } else if (ast.foodProduced < ast.maxPopulation) {
     desired = 'hydro_farm';
-  } else if (ast.buildings.filter((b) => b.type === 'ore_mine').length < 2) {
-    desired = 'ore_mine';
-  } else if (ast.buildings.filter((b) => b.type === 'defense_laser').length < 2) {
-    desired = 'defense_laser';
+  } else if ((ast.plagueTimer ?? 0) > 0 && !ast.buildings.some((b) => b.type === 'medical_bay')) {
+    desired = 'medical_bay';
+  } else if ((ast.crimeLevel ?? 0) > 35 && !ast.buildings.some((b) => b.type === 'security_hq')) {
+    desired = 'security_hq';
+  } else if (ast.buildings.filter((b) => b.type === 'ore_mine' || b.type === 'deep_drill').length < 2) {
+    desired = f.blueprints.includes('deep_drill') ? 'deep_drill' : 'ore_mine';
+  } else if (totalOreInBag(ast.oreStock) > ast.oreCapacity * 0.85 && !ast.buildings.some((b) => b.type === 'ore_silo')) {
+    desired = 'ore_silo';
+  } else if (ast.buildings.filter((b) => b.type === 'defense_laser' || b.type === 'flak_battery').length < 2) {
+    desired = f.blueprints.includes('flak_battery') ? 'flak_battery' : 'defense_laser';
   } else if (f.blueprints.includes('shield_gen') && !ast.buildings.some((b) => b.type === 'shield_gen')) {
     desired = 'shield_gen';
+  } else if (f.blueprints.includes('troop_barracks') && !ast.buildings.some((b) => b.type === 'troop_barracks')) {
+    desired = 'troop_barracks';
   } else if (!ast.buildings.some((b) => b.type === 'missile_silo')) {
     desired = 'missile_silo';
   } else if (!ast.buildings.some((b) => b.type === 'shipyard')) {
@@ -1876,7 +2541,7 @@ function aiBuildOnColony(state: GameState, ast: Asteroid, fid: FactionId): void 
 
   if (!desired) return;
   const tile =
-    desired === 'ore_mine'
+    desired === 'ore_mine' || desired === 'deep_drill'
       ? emptyTiles.find((t) => t.terrain === 'vein') ?? emptyTiles[0]
       : emptyTiles[Math.floor(Math.random() * emptyTiles.length)];
 
@@ -1901,10 +2566,9 @@ function checkOutcome(state: GameState, sounds: SoundCue[]): void {
     return;
   }
 
-  // Hegemony victory: every surviving alien faction is eliminated or allied
   const hostilesOrUnallied = AI_FACTION_IDS.filter((fid) => {
     const f = state.factions[fid];
-    return f.alive && f.treatyWithPlayer !== 'alliance';
+    return f?.alive && f.treatyWithPlayer !== 'alliance';
   });
   if (hostilesOrUnallied.length === 0) {
     state.outcome = {
@@ -1917,7 +2581,6 @@ function checkOutcome(state: GameState, sounds: SoundCue[]): void {
     return;
   }
 
-  // Corporate quota victory: cumulative TetraCorp ore sales + treasury reaches quota target
   const corporateValue = state.market.totalSales + state.factions.player.credits;
   if (corporateValue >= state.market.quotaTarget) {
     state.outcome = {

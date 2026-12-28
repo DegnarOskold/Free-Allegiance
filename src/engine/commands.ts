@@ -1,16 +1,31 @@
 import {
   ADVISORS,
+  AGENT_ROLES,
+  ALL_FACTION_IDS,
   BLUEPRINTS,
   BUILDINGS,
   ESPIONAGE_OPS,
+  MISSILE_CHASSIS,
   ORE_LIST,
+  ORES,
   SECONDS_PER_DAY,
+  SHIP_CLASS_LIST,
   SHIPS,
+  WARHEAD_LIST,
   WARHEADS,
+  emptyMissileBag,
+  emptyShipBag,
+  totalOreInBag,
+  totalShipsInBag,
 } from '../data/catalog';
-import { createBuildingInstance, recomputeColonyStats } from './generator';
+import {
+  createBuildingInstance,
+  recomputeColonyStats,
+  syncFactionOreStock,
+} from './generator';
 import type {
   AdvisorId,
+  AgentEntity,
   AlertLogEntry,
   Asteroid,
   BlueprintId,
@@ -21,10 +36,13 @@ import type {
   FactionId,
   FleetInFlight,
   GameState,
+  LogisticsRole,
+  MissileChassis,
   OreBag,
   OreType,
   PendingDiplomaticProposal,
   ShipClass,
+  TreatyType,
   VisualEffect,
   WarheadType,
 } from '../types/game';
@@ -73,8 +91,8 @@ export function pushAlert(
     asteroidId: extra?.asteroidId,
     factionId: extra?.factionId,
   });
-  if (state.alerts.length > 60) {
-    state.alerts.length = 60;
+  if (state.alerts.length > 75) {
+    state.alerts.length = 75;
   }
 
   if (extra?.autoPauseKind === 'danger' && state.settings.autoPauseOnDanger && state.speed > 0) {
@@ -98,8 +116,8 @@ export function addEffect(
     id: allocId(state, 'fx'),
     age: 0,
   });
-  if (state.effects.length > 90) {
-    state.effects.splice(0, state.effects.length - 90);
+  if (state.effects.length > 95) {
+    state.effects.splice(0, state.effects.length - 95);
   }
 }
 
@@ -122,35 +140,214 @@ export function countFactionBuildings(
   return count;
 }
 
+export function setFactionRelation(
+  state: GameState,
+  a: FactionId,
+  b: FactionId,
+  deltaOrExact: number,
+  mode: 'delta' | 'exact' = 'delta'
+): number {
+  if (a === b) return 100;
+  const cur =
+    state.relationsMatrix?.[a]?.[b] ??
+    (a === 'player'
+      ? state.factions[b]?.relationToPlayer ?? 0
+      : b === 'player'
+        ? state.factions[a]?.relationToPlayer ?? 0
+        : 0);
+  const next = Math.max(-100, Math.min(100, mode === 'delta' ? cur + deltaOrExact : deltaOrExact));
+  if (state.relationsMatrix?.[a]) state.relationsMatrix[a][b] = next;
+  if (state.relationsMatrix?.[b]) state.relationsMatrix[b][a] = next;
+  if (a === 'player' && state.factions[b]) state.factions[b].relationToPlayer = next;
+  if (b === 'player' && state.factions[a]) state.factions[a].relationToPlayer = next;
+  return next;
+}
+
+export function setFactionTreaty(
+  state: GameState,
+  a: FactionId,
+  b: FactionId,
+  treaty: TreatyType
+): void {
+  if (a === b) return;
+  if (state.treatiesMatrix?.[a]) state.treatiesMatrix[a][b] = treaty;
+  if (state.treatiesMatrix?.[b]) state.treatiesMatrix[b][a] = treaty;
+  if (a === 'player' && state.factions[b]) state.factions[b].treatyWithPlayer = treaty;
+  if (b === 'player' && state.factions[a]) state.factions[a].treatyWithPlayer = treaty;
+}
+
+export function getFactionTreaty(state: GameState, a: FactionId, b: FactionId): TreatyType {
+  if (a === b) return 'alliance';
+  if (a === 'player') return state.factions[b]?.treatyWithPlayer ?? 'neutral';
+  if (b === 'player') return state.factions[a]?.treatyWithPlayer ?? 'neutral';
+  return state.treatiesMatrix?.[a]?.[b] ?? 'neutral';
+}
+
+export function getFactionRelation(state: GameState, a: FactionId, b: FactionId): number {
+  if (a === b) return 100;
+  if (a === 'player') return state.factions[b]?.relationToPlayer ?? 0;
+  if (b === 'player') return state.factions[a]?.relationToPlayer ?? 0;
+  return state.relationsMatrix?.[a]?.[b] ?? 0;
+}
+
 export function hasAdvisor(state: GameState, advisor: AdvisorId): boolean {
-  return state.market.hiredAdvisors.includes(advisor);
+  if (state.market.hiredAdvisors.includes(advisor)) return true;
+  const roleMap: Record<AdvisorId, AgentEntity['role']> = {
+    engineer: 'engineer',
+    miner: 'geologist',
+    tactician: 'tactician',
+    spymaster: 'spy',
+    broker: 'diplomat',
+  };
+  const role = roleMap[advisor];
+  return (state.agents ?? []).some(
+    (a) => a.role === role && (a.status === 'stationed' || a.status === 'undercover')
+  );
+}
+
+export function getColonyAgentBonuses(state: GameState, ast: Asteroid): {
+  buildMult: number;
+  repairMult: number;
+  miningMult: number;
+  combatMult: number;
+  crimeReduction: number;
+  taxMult: number;
+  moraleBonus: number;
+} {
+  let buildMult = 1.0;
+  let repairMult = 1.0;
+  let miningMult = 1.0;
+  let combatMult = 1.0;
+  let crimeReduction = 0;
+  let taxMult = 1.0;
+  let moraleBonus = 0;
+
+  if (ast.owner !== 'player') {
+    return { buildMult, repairMult, miningMult, combatMult, crimeReduction, taxMult, moraleBonus };
+  }
+
+  const stationedHere = (state.agents ?? []).filter(
+    (a) => a.status === 'stationed' && a.asteroidId === ast.id
+  );
+  for (const ag of stationedHere) {
+    if (ag.role === 'engineer') {
+      buildMult += 0.15 * ag.skill;
+      repairMult += 0.2 * ag.skill;
+    } else if (ag.role === 'geologist') {
+      miningMult += 0.18 * ag.skill;
+    } else if (ag.role === 'tactician') {
+      combatMult += 0.12 * ag.skill;
+    } else if (ag.role === 'governor') {
+      crimeReduction += 12 * ag.skill;
+      taxMult += 0.1 * ag.skill;
+      moraleBonus += 4 * ag.skill;
+    }
+  }
+
+  // Legacy advisor fallback if hired via old API without stationed agents on this rock
+  if (buildMult === 1.0 && hasAdvisor(state, 'engineer')) {
+    buildMult = 1.18;
+    repairMult = 1.25;
+  }
+  if (miningMult === 1.0 && hasAdvisor(state, 'miner')) {
+    miningMult = 1.16;
+  }
+  if (combatMult === 1.0 && hasAdvisor(state, 'tactician')) {
+    combatMult = 1.15;
+  }
+
+  return { buildMult, repairMult, miningMult, combatMult, crimeReduction, taxMult, moraleBonus };
+}
+
+export function getColonySensorRadius(state: GameState, ast: Asteroid): number {
+  if (!ast.owner || ast.empStormTimer > 0) return 85;
+  let radius = 0;
+  for (const b of ast.buildings) {
+    if (b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0) {
+      const def = BUILDINGS[b.type];
+      if (def.sensorRange) radius += def.sensorRange;
+    }
+  }
+  if (radius === 0) radius = 160;
+  if (state.activeHazard?.kind === 'solar_flare') {
+    radius *= 0.55;
+  }
+  return Math.round(radius);
+}
+
+export function isPointInPlayerSensors(
+  state: GameState,
+  x: number,
+  y: number,
+  cloaked = false
+): boolean {
+  if (state.isDemoMode && !state.enforceSensorFogInDemo) {
+    return true;
+  }
+  const flareMult = state.activeHazard?.kind === 'solar_flare' ? 0.55 : 1.0;
+
+  for (const ast of state.asteroids) {
+    if (ast.owner !== 'player') continue;
+    const rad = getColonySensorRadius(state, ast);
+    const dist = Math.hypot(ast.x - x, ast.y - y);
+    if (!cloaked) {
+      if (dist <= rad) return true;
+    } else {
+      const hasDeepSensor = ast.buildings.some(
+        (b) => b.type === 'sensor_array' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0
+      );
+      const detectR = hasDeepSensor ? rad * 0.55 : Math.max(75, ast.radius + 50);
+      if (dist <= detectR) return true;
+    }
+  }
+
+  // Player Scout Probes in flight project mobile radar!
+  for (const flt of state.fleets) {
+    if (flt.owner !== 'player' || flt.ships.scout <= 0) continue;
+    const scoutR = (SHIPS.scout.sensorRange ?? 160) * flareMult * (cloaked ? 0.5 : 1.0);
+    if (Math.hypot(flt.x - x, flt.y - y) <= scoutR) return true;
+  }
+
+  return false;
 }
 
 export function getOreSellMultiplier(state: GameState): number {
   const relays = countFactionBuildings(state, 'player', 'trade_beacon');
-  const brokerBonus = hasAdvisor(state, 'broker') ? 0.18 : 0;
+  const diplomatBonus = (state.agents ?? [])
+    .filter((a) => a.role === 'diplomat' && a.status === 'stationed')
+    .reduce((acc, a) => acc + 0.06 * a.skill, 0);
+  const brokerBonus = diplomatBonus > 0 ? Math.min(0.3, diplomatBonus) : hasAdvisor(state, 'broker') ? 0.18 : 0;
   const tradePacts = Object.values(state.factions).filter(
     (f) => f.id !== 'player' && f.alive && (f.treatyWithPlayer === 'trade' || f.treatyWithPlayer === 'alliance')
   ).length;
   return 1 + Math.min(0.4, relays * 0.08) + brokerBonus + tradePacts * 0.06;
 }
 
-export function getBuildSpeedMultiplier(state: GameState, factionId: FactionId): number {
-  if (factionId === 'player' && hasAdvisor(state, 'engineer')) return 1.3;
-  return 1.0;
+export function getBuildSpeedMultiplier(
+  state: GameState,
+  factionId: FactionId,
+  asteroid?: Asteroid
+): number {
+  if (factionId !== 'player') return 1.0;
+  if (asteroid) {
+    return getColonyAgentBonuses(state, asteroid).buildMult;
+  }
+  return hasAdvisor(state, 'engineer') ? 1.3 : 1.0;
 }
 
 export function canAfford(
   state: GameState,
   factionId: FactionId,
   credits: number,
-  ores: Partial<OreBag>
+  ores: Partial<OreBag>,
+  asteroid?: Asteroid
 ): boolean {
   const f = state.factions[factionId];
-  if (f.credits < credits) return false;
+  if (!f || f.credits < credits) return false;
+  const stock = asteroid ? asteroid.oreStock : f.oreStock;
   for (const ore of ORE_LIST) {
     const req = ores[ore] ?? 0;
-    if (f.oreStock[ore] < req) return false;
+    if (req > 0 && (stock[ore] ?? 0) < req) return false;
   }
   return true;
 }
@@ -159,16 +356,43 @@ export function spendResources(
   state: GameState,
   factionId: FactionId,
   credits: number,
-  ores: Partial<OreBag>
+  ores: Partial<OreBag>,
+  asteroid?: Asteroid
 ): void {
   const f = state.factions[factionId];
+  if (!f) return;
   f.credits = Math.max(0, Math.round(f.credits - credits));
+
+  if (asteroid) {
+    for (const ore of ORE_LIST) {
+      const req = ores[ore] ?? 0;
+      if (req > 0) {
+        asteroid.oreStock[ore] = Math.max(0, Number((asteroid.oreStock[ore] - req).toFixed(2)));
+      }
+    }
+    syncFactionOreStock(state, factionId);
+    return;
+  }
+
+  // Deduct across owned colonies (depots first)
+  const cols = getFactionColonies(state, factionId).sort((a, b) => {
+    const ar = a.logisticsRole === 'depot' ? 0 : 1;
+    const br = b.logisticsRole === 'depot' ? 0 : 1;
+    return ar - br;
+  });
   for (const ore of ORE_LIST) {
-    const req = ores[ore] ?? 0;
-    if (req > 0) {
-      f.oreStock[ore] = Math.max(0, Number((f.oreStock[ore] - req).toFixed(2)));
+    let rem = ores[ore] ?? 0;
+    if (rem <= 0) continue;
+    for (const c of cols) {
+      if (rem <= 0) break;
+      const take = Math.min(c.oreStock[ore] ?? 0, rem);
+      if (take > 0) {
+        c.oreStock[ore] = Math.max(0, Number((c.oreStock[ore] - take).toFixed(2)));
+        rem -= take;
+      }
     }
   }
+  syncFactionOreStock(state, factionId);
 }
 
 export function getColonyRepairRatePerSec(state: GameState, ast: Asteroid): number {
@@ -183,25 +407,34 @@ export function getColonyRepairRatePerSec(state: GameState, ast: Asteroid): numb
       : ast.powerProduced >= ast.powerConsumed
         ? 1
         : Math.max(0.25, ast.powerProduced / ast.powerConsumed);
-  const engBonus = ast.owner === 'player' && hasAdvisor(state, 'engineer') ? 1.35 : 1.0;
-  return bays * 2.4 * powerRatio * engBonus;
+  const engBonus = getColonyAgentBonuses(state, ast).repairMult;
+  return bays * 1.4 * powerRatio * engBonus;
 }
 
 export function getPlayerNetIncomePerDay(state: GameState): number {
   let income = 0;
   for (const ast of getFactionColonies(state, 'player')) {
+    const ag = getColonyAgentBonuses(state, ast);
     const moraleFactor = 0.5 + ast.morale / 120;
-    income += ast.population * 0.22 * moraleFactor;
+    const taxFactor = (ast.taxRate ?? 10) / 10;
+    const crimeDrain = 1 - Math.min(0.6, (ast.crimeLevel ?? 0) / 140);
+    income += ast.population * 0.24 * moraleFactor * taxFactor * crimeDrain * ag.taxMult;
     for (const b of ast.buildings) {
       if (b.buildProgress >= 1) {
         income -= BUILDINGS[b.type].upkeepCredits;
       }
     }
   }
-  for (const adv of state.market.hiredAdvisors) {
-    income -= ADVISORS[adv].upkeepPerDay;
+  const activeAgents = (state.agents ?? []).filter(
+    (a) => a.status === 'stationed' || a.status === 'in_transit' || a.status === 'undercover'
+  );
+  if (activeAgents.length > 0) {
+    for (const a of activeAgents) income -= a.upkeepPerDay;
+  } else {
+    for (const adv of state.market.hiredAdvisors) {
+      income -= ADVISORS[adv].upkeepPerDay;
+    }
   }
-  // Trade pact passive dividend (scaled for 2s/day classic calendar)
   for (const f of Object.values(state.factions)) {
     if (f.id !== 'player' && f.alive) {
       if (f.treatyWithPlayer === 'trade') income += 6;
@@ -209,6 +442,127 @@ export function getPlayerNetIncomePerDay(state: GameState): number {
     }
   }
   return Math.round(income);
+}
+
+export function setColonyLogisticsRole(
+  state: GameState,
+  asteroidId: string,
+  role: LogisticsRole
+): CommandResult {
+  const ast = state.asteroids.find((a) => a.id === asteroidId);
+  if (!ast || ast.owner !== 'player') return { ok: false, message: 'Invalid colony.' };
+  ast.logisticsRole = role;
+  const label =
+    role === 'depot'
+      ? 'CENTRAL DEPOT (receives auto-shuttled ore)'
+      : role === 'exporter'
+        ? 'MINING EXPORTER (auto-ships surplus ore to Depots)'
+        : 'BALANCED (holds local ore)';
+  return { ok: true, message: `${ast.name} logistics set to ${label}.`, sound: 'click' };
+}
+
+export function setColonyTaxRate(
+  state: GameState,
+  asteroidId: string,
+  taxRate: number
+): CommandResult {
+  const ast = state.asteroids.find((a) => a.id === asteroidId);
+  if (!ast || ast.owner !== 'player') return { ok: false, message: 'Invalid colony.' };
+  const clamped = Math.max(0, Math.min(20, Math.round(taxRate / 5) * 5));
+  ast.taxRate = clamped;
+  return {
+    ok: true,
+    message: `${ast.name} tax rate set to ${clamped}%${clamped >= 15 ? ' (high tax increases crime!)' : clamped <= 5 ? ' (low tax boosts morale & growth!)' : ''}.`,
+    sound: 'click',
+  };
+}
+
+export function dispatchCargoShuttle(
+  state: GameState,
+  fromAsteroidId: string,
+  targetAsteroidId: string,
+  cargo: Partial<OreBag>,
+  factionId: FactionId = 'player',
+  returnAsteroidId?: string
+): CommandResult {
+  if (fromAsteroidId === targetAsteroidId) {
+    return { ok: false, message: 'Select a different destination colony.' };
+  }
+  const from = state.asteroids.find((a) => a.id === fromAsteroidId);
+  const target = state.asteroids.find((a) => a.id === targetAsteroidId);
+  if (!from || !target) return { ok: false, message: 'Invalid asteroid selection.' };
+  if (from.owner !== factionId || target.owner !== factionId) {
+    return { ok: false, message: 'Cargo shuttles must fly between your own colonies.' };
+  }
+  if ((from.stationedShips.freighter ?? 0) <= 0) {
+    return { ok: false, message: `No Cargo Freighter stationed at ${from.name}.` };
+  }
+
+  const cleanCargo: Partial<OreBag> = {};
+  let totalCargo = 0;
+  for (const ore of ORE_LIST) {
+    const req = Math.max(0, Math.floor(cargo[ore] ?? 0));
+    const avail = Math.floor(from.oreStock[ore] ?? 0);
+    const load = Math.min(req, avail);
+    if (load > 0) {
+      cleanCargo[ore] = load;
+      totalCargo += load;
+    }
+  }
+  if (totalCargo <= 0) {
+    return { ok: false, message: 'Select at least 1 unit of local ore to ship.' };
+  }
+
+  const capPerShip = SHIPS.freighter.cargoCapacity ?? 80;
+  const maxPossible = from.stationedShips.freighter * capPerShip;
+  if (totalCargo > maxPossible) {
+    return {
+      ok: false,
+      message: `Cargo (${totalCargo}u) exceeds stationed Freighter capacity (${maxPossible}u).`,
+    };
+  }
+
+  const freightersNeeded = Math.max(1, Math.ceil(totalCargo / capPerShip));
+  from.stationedShips.freighter -= freightersNeeded;
+  for (const ore of ORE_LIST) {
+    const load = cleanCargo[ore] ?? 0;
+    if (load > 0) {
+      from.oreStock[ore] = Math.max(0, Number((from.oreStock[ore] - load).toFixed(2)));
+    }
+  }
+  syncFactionOreStock(state, factionId);
+
+  const ships = emptyShipBag();
+  ships.freighter = freightersNeeded;
+
+  spawnDepartingShipsVisual(state, from, target, ships, factionId);
+
+  const cloaked = from.buildings.some(
+    (b) => b.type === 'cloak_gen' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0 && from.empStormTimer <= 0
+  );
+
+  state.fleets.push({
+    id: allocId(state, 'flt'),
+    owner: factionId,
+    fromAsteroidId,
+    targetAsteroidId,
+    mission: 'cargo',
+    ships,
+    cargo: cleanCargo,
+    returnAsteroidId,
+    cloaked,
+    x: from.x,
+    y: from.y,
+    speed: SHIPS.freighter.speed,
+    hp: SHIPS.freighter.hp * freightersNeeded,
+    maxHp: SHIPS.freighter.hp * freightersNeeded,
+  });
+
+  return {
+    ok: true,
+    message: `Dispatched ${freightersNeeded} Freighter(s) carrying ${totalCargo}u ore from ${from.name} → ${target.name}.`,
+    sound: 'scan',
+  };
 }
 
 export function retreatFromBattle(state: GameState, asteroidId: string): CommandResult {
@@ -226,12 +580,7 @@ export function retreatFromBattle(state: GameState, asteroidId: string): Command
       Math.hypot(b.x - (ast?.x ?? 0), b.y - (ast?.y ?? 0))
   )[0];
 
-  const retreatingShips: Record<ShipClass, number> = {
-    scout: 0,
-    colony_ship: 0,
-    interceptor: 0,
-    frigate: 0,
-  };
+  const retreatingShips = emptyShipBag();
   let retreatCount = 0;
   let totalHp = 0;
   let minSpeed = 999;
@@ -260,7 +609,7 @@ export function retreatFromBattle(state: GameState, asteroidId: string): Command
       ships: retreatingShips,
       x: ast.x,
       y: ast.y,
-      speed: minSpeed < 999 ? minSpeed : 20,
+      speed: minSpeed < 999 ? minSpeed : 11,
       hp: Math.max(1, Math.round(totalHp)),
       maxHp: Math.max(1, Math.round(totalHp)),
     });
@@ -316,8 +665,17 @@ export function canPlaceBuilding(
   if (tile.buildingId !== null) {
     return { ok: false, message: 'Tile is already occupied.' };
   }
-  if (!canAfford(state, factionId, def.costCredits, def.costOres)) {
-    return { ok: false, message: 'Insufficient credits or ores.' };
+  if (!canAfford(state, factionId, def.costCredits, def.costOres, ast)) {
+    if (faction.credits < def.costCredits) {
+      return { ok: false, message: `Need ${def.costCredits} Cr.` };
+    }
+    const missing = ORE_LIST.filter((o) => (def.costOres[o] ?? 0) > (ast.oreStock[o] ?? 0))
+      .map((o) => `${def.costOres[o]} ${ORES[o].short}`)
+      .join(', ');
+    return {
+      ok: false,
+      message: `Need local ${missing} on ${ast.name} (shuttle ore via Freighter or mine locally).`,
+    };
   }
 
   return { ok: true, message: 'Ready to construct.' };
@@ -338,7 +696,7 @@ export function placeBuilding(
   const def = BUILDINGS[type];
   const tile = ast.tiles[y * ast.gridSize + x];
 
-  spendResources(state, factionId, def.costCredits, def.costOres);
+  spendResources(state, factionId, def.costCredits, def.costOres, ast);
   const b = createBuildingInstance(allocId(state, 'bld'), type, x, y, false);
   tile.buildingId = b.id;
   ast.buildings.push(b);
@@ -399,7 +757,10 @@ export function repairBuilding(
 
   const damageRatio = (b.maxHp - b.hp) / b.maxHp;
   const engDiscount = hasAdvisor(state, 'engineer') ? 0.8 : 1.0;
-  const repairCost = Math.max(20, Math.round(Math.max(120, BUILDINGS[b.type].costCredits) * 0.45 * damageRatio * engDiscount));
+  const repairCost = Math.max(
+    20,
+    Math.round(Math.max(120, BUILDINGS[b.type].costCredits) * 0.45 * damageRatio * engDiscount)
+  );
   if (state.factions.player.credits < repairCost) {
     return { ok: false, message: `Need ${repairCost} Cr to repair.` };
   }
@@ -451,11 +812,11 @@ export function queueMissile(
   if (ast.missileQueue.length >= 6) {
     return { ok: false, message: 'Missile fabrication queue is full.' };
   }
-  if (!canAfford(state, factionId, def.costCredits, def.costOres)) {
-    return { ok: false, message: 'Insufficient credits or ores.' };
+  if (!canAfford(state, factionId, def.costCredits, def.costOres, ast)) {
+    return { ok: false, message: `Insufficient credits or local ores on ${ast.name}.` };
   }
 
-  spendResources(state, factionId, def.costCredits, def.costOres);
+  spendResources(state, factionId, def.costCredits, def.costOres, ast);
   ast.missileQueue.push({
     id: allocId(state, 'mq'),
     warhead,
@@ -483,14 +844,23 @@ export function queueShip(
   if (def.requiresBlueprint && !state.factions[factionId].blueprints.includes(def.requiresBlueprint)) {
     return { ok: false, message: `Requires blueprint: ${BLUEPRINTS[def.requiresBlueprint].name}.` };
   }
+  if (
+    def.requiresBuilding &&
+    !ast.buildings.some((b) => b.type === def.requiresBuilding && b.buildProgress >= 1 && b.enabled)
+  ) {
+    return {
+      ok: false,
+      message: `Requires operational ${BUILDINGS[def.requiresBuilding].name} on ${ast.name}.`,
+    };
+  }
   if (ast.shipQueue.length >= 6) {
     return { ok: false, message: 'Shipyard queue is full.' };
   }
-  if (!canAfford(state, factionId, def.costCredits, def.costOres)) {
-    return { ok: false, message: 'Insufficient credits or ores.' };
+  if (!canAfford(state, factionId, def.costCredits, def.costOres, ast)) {
+    return { ok: false, message: `Insufficient credits or local ores on ${ast.name}.` };
   }
 
-  spendResources(state, factionId, def.costCredits, def.costOres);
+  spendResources(state, factionId, def.costCredits, def.costOres, ast);
   ast.shipQueue.push({
     id: allocId(state, 'sq'),
     shipClass,
@@ -506,77 +876,10 @@ export function launchMissile(
   fromAsteroidId: string,
   targetAsteroidId: string,
   warhead: WarheadType,
-  factionId: FactionId = 'player'
+  factionId: FactionId = 'player',
+  chassis: MissileChassis = 'standard'
 ): CommandResult {
-  if (fromAsteroidId === targetAsteroidId) {
-    return { ok: false, message: 'Cannot fire on your own launch site.' };
-  }
-  const from = state.asteroids.find((a) => a.id === fromAsteroidId);
-  const target = state.asteroids.find((a) => a.id === targetAsteroidId);
-  if (!from || !target) return { ok: false, message: 'Invalid launch or target asteroid.' };
-  if (from.owner !== factionId) return { ok: false, message: 'You do not control the launch colony.' };
-  if (from.missiles[warhead] <= 0) return { ok: false, message: `No ${WARHEADS[warhead].name} in stockpile.` };
-
-  const readySilo = from.buildings.find(
-    (b) =>
-      b.type === 'missile_silo' &&
-      b.buildProgress >= 1 &&
-      b.enabled &&
-      b.empDisabledTimer <= 0 &&
-      from.empStormTimer <= 0
-  );
-  if (!readySilo) return { ok: false, message: 'No operational Missile Silo online.' };
-
-  from.missiles[warhead] -= 1;
-  const def = WARHEADS[warhead];
-  const dx = target.x - from.x;
-  const dy = target.y - from.y;
-  const dist = Math.max(1, Math.hypot(dx, dy));
-
-  state.missiles.push({
-    id: allocId(state, 'msl'),
-    owner: factionId,
-    warhead,
-    fromAsteroidId,
-    targetAsteroidId,
-    x: from.x + (dx / dist) * (from.radius + 4),
-    y: from.y + (dy / dist) * (from.radius + 4),
-    vx: (dx / dist) * def.speed,
-    vy: (dy / dist) * def.speed,
-    speed: def.speed,
-    hp: def.hp,
-  });
-
-  if (factionId === 'player') {
-    state.stats.missilesLaunched += 1;
-    if (target.owner && target.owner !== 'player') {
-      const targetFaction = state.factions[target.owner];
-      targetFaction.relationToPlayer = Math.max(-100, targetFaction.relationToPlayer - (warhead === 'nuclear' ? 45 : 22));
-      targetFaction.treatyWithPlayer = 'war';
-      if (warhead === 'nuclear') {
-        // Other alien factions frown on nukes
-        for (const f of Object.values(state.factions)) {
-          if (f.id !== 'player' && f.id !== target.owner && f.alive) {
-            f.relationToPlayer = Math.max(-100, f.relationToPlayer - 10);
-          }
-        }
-      }
-    }
-  } else if (target.owner === 'player') {
-    pushAlert(
-      state,
-      'danger',
-      'INCOMING MISSILE DETECTED!',
-      `${state.factions[factionId].name} launched a ${def.name} toward ${target.name}!`,
-      { asteroidId: target.id, factionId, autoPauseKind: 'danger' }
-    );
-  }
-
-  return {
-    ok: true,
-    message: `Launched ${def.name} at ${target.name}.`,
-    sound: 'missile',
-  };
+  return launchMissileWave(state, fromAsteroidId, targetAsteroidId, { [warhead]: 1 }, factionId, chassis);
 }
 
 export function launchMissileWave(
@@ -584,7 +887,8 @@ export function launchMissileWave(
   fromAsteroidId: string,
   targetAsteroidId: string,
   warheads: Partial<Record<WarheadType, number>>,
-  factionId: FactionId = 'player'
+  factionId: FactionId = 'player',
+  chassis: MissileChassis = 'standard'
 ): CommandResult {
   if (fromAsteroidId === targetAsteroidId) {
     return { ok: false, message: 'Cannot fire on your own launch site.' };
@@ -604,57 +908,83 @@ export function launchMissileWave(
   );
   if (!readySilo) return { ok: false, message: 'No operational Missile Silo online.' };
 
-  const order: WarheadType[] = ['emp', 'standard', 'cluster', 'nuclear'];
-  const manifest: Record<WarheadType, number> = {
-    standard: Math.max(0, Math.floor(warheads.standard ?? 0)),
-    emp: Math.max(0, Math.floor(warheads.emp ?? 0)),
-    cluster: Math.max(0, Math.floor(warheads.cluster ?? 0)),
-    nuclear: Math.max(0, Math.floor(warheads.nuclear ?? 0)),
-  };
-
-  const totalCount = manifest.standard + manifest.emp + manifest.cluster + manifest.nuclear;
-  if (totalCount === 0) {
-    return { ok: false, message: 'Select at least 1 warhead to launch.' };
-  }
-
-  for (const w of order) {
-    if (from.missiles[w] < manifest[w]) {
-      return { ok: false, message: `Not enough ${WARHEADS[w].name} in stockpile.` };
-    }
+  const chDef = MISSILE_CHASSIS[chassis];
+  if (chDef.requiresBlueprint && !state.factions[factionId].blueprints.includes(chDef.requiresBlueprint)) {
+    return { ok: false, message: `Requires blueprint: ${BLUEPRINTS[chDef.requiresBlueprint].name}.` };
   }
 
   const dx = target.x - from.x;
   const dy = target.y - from.y;
   const dist = Math.max(1, Math.hypot(dx, dy));
+  if (chDef.maxRange > 0 && dist > chDef.maxRange) {
+    return {
+      ok: false,
+      message: `${target.name} (${Math.round(dist)}u) exceeds ${chDef.name} range (${chDef.maxRange}u)! Use Heavy Long-Range Chassis.`,
+    };
+  }
+
+  const order: WarheadType[] = ['emp', 'standard', 'bio_plague', 'subverter', 'cluster', 'seismic', 'nuclear'];
+  const manifest = emptyMissileBag();
+  let totalCount = 0;
+  for (const w of order) {
+    const qty = Math.max(0, Math.floor(warheads[w] ?? 0));
+    manifest[w] = qty;
+    totalCount += qty;
+  }
+
+  if (totalCount === 0) {
+    return { ok: false, message: 'Select at least 1 warhead to launch.' };
+  }
+
+  for (const w of order) {
+    if ((from.missiles[w] ?? 0) < manifest[w]) {
+      return { ok: false, message: `Not enough ${WARHEADS[w].name} in stockpile.` };
+    }
+  }
+
+  const chassisCost = chDef.extraCredits * totalCount;
+  if (chassisCost > 0 && state.factions[factionId].credits < chassisCost) {
+    return { ok: false, message: `Need ${chassisCost} Cr for ${chDef.name} boosters.` };
+  }
+  if (chassisCost > 0) {
+    state.factions[factionId].credits -= chassisCost;
+  }
+
   const nx = dx / dist;
   const ny = dy / dist;
   const perpX = -ny;
   const perpY = nx;
 
-  // Match wave cruise speed to the fastest EMP/lead warhead or slowest warhead so the salvo arrives together!
   let waveIdx = 0;
   let hasNuke = false;
+  let hasBio = false;
   for (const w of order) {
     const qty = manifest[w];
     if (qty <= 0) continue;
     const def = WARHEADS[w];
     if (w === 'nuclear') hasNuke = true;
+    if (w === 'bio_plague') hasBio = true;
     for (let k = 0; k < qty; k++) {
       from.missiles[w] -= 1;
       const spread = (waveIdx - (totalCount - 1) / 2) * 8;
       const backStep = Math.floor(waveIdx / 3) * 6;
+      const spd = def.speed * chDef.speedMult;
       state.missiles.push({
         id: allocId(state, 'msl'),
         owner: factionId,
         warhead: w,
+        chassis,
+        cloaked: chDef.cloaked,
         fromAsteroidId,
         targetAsteroidId,
         x: from.x + nx * (from.radius + 4 - backStep) + perpX * spread,
         y: from.y + ny * (from.radius + 4 - backStep) + perpY * spread,
-        vx: nx * def.speed,
-        vy: ny * def.speed,
-        speed: def.speed,
-        hp: def.hp,
+        vx: nx * spd,
+        vy: ny * spd,
+        speed: spd,
+        hp: def.hp + chDef.bonusHp,
+        maxRange: chDef.maxRange,
+        distanceTraveled: 0,
       });
       waveIdx++;
     }
@@ -663,32 +993,74 @@ export function launchMissileWave(
   if (factionId === 'player') {
     state.stats.missilesLaunched += totalCount;
     if (target.owner && target.owner !== 'player') {
-      const targetFaction = state.factions[target.owner];
-      targetFaction.relationToPlayer = Math.max(-100, targetFaction.relationToPlayer - (hasNuke ? 45 : 22));
-      targetFaction.treatyWithPlayer = 'war';
-      if (hasNuke) {
-        for (const f of Object.values(state.factions)) {
-          if (f.id !== 'player' && f.id !== target.owner && f.alive) {
-            f.relationToPlayer = Math.max(-100, f.relationToPlayer - 10);
+      setFactionRelation(state, 'player', target.owner, hasNuke ? -45 : hasBio ? -35 : -22);
+      setFactionTreaty(state, 'player', target.owner, 'war');
+      if (hasNuke || hasBio) {
+        for (const fid of ALL_FACTION_IDS) {
+          if (fid !== 'player' && fid !== target.owner && state.factions[fid].alive) {
+            setFactionRelation(state, 'player', fid, hasNuke ? -10 : -8);
           }
         }
       }
     }
-  } else if (target.owner === 'player') {
-    pushAlert(
-      state,
-      'danger',
-      'INCOMING MISSILE SALVO DETECTED!',
-      `${state.factions[factionId].name} launched a wave of ${totalCount} missiles toward ${target.name}!`,
-      { asteroidId: target.id, factionId, autoPauseKind: 'danger' }
-    );
+  } else if (target.owner && target.owner !== factionId) {
+    setFactionRelation(state, factionId, target.owner, hasNuke ? -40 : -20);
+    setFactionTreaty(state, factionId, target.owner, 'war');
+    if (target.owner === 'player' && isPointInPlayerSensors(state, from.x, from.y, chDef.cloaked)) {
+      pushAlert(
+        state,
+        'danger',
+        totalCount > 1 ? 'INCOMING MISSILE SALVO DETECTED!' : 'INCOMING MISSILE DETECTED!',
+        `${state.factions[factionId].name} launched ${totalCount} missile(s) toward ${target.name}!`,
+        { asteroidId: target.id, factionId, autoPauseKind: 'danger' }
+      );
+    }
   }
 
   return {
     ok: true,
-    message: `Launched ${totalCount}-missile wave at ${target.name}!`,
+    message:
+      totalCount > 1
+        ? `Launched ${totalCount}-missile ${chDef.short} wave at ${target.name}!`
+        : `Launched ${chDef.short} missile at ${target.name}.`,
     sound: 'missile',
   };
+}
+
+function spawnDepartingShipsVisual(
+  state: GameState,
+  from: Asteroid,
+  target: Asteroid,
+  manifest: Record<ShipClass, number>,
+  factionId: FactionId
+): void {
+  if (!Array.isArray(state.departingShips)) {
+    state.departingShips = [];
+  }
+  const heading = Math.atan2(target.y - from.y, target.x - from.x);
+  const center = (from.gridSize - 1) / 2;
+  const orbitR = from.gridSize * 0.56;
+  let depIdx = 0;
+  for (const cls of SHIP_CLASS_LIST) {
+    for (let k = 0; k < Math.min(4, manifest[cls]); k++) {
+      const slotTheta = (depIdx * 2.39996 + 0.5) % (Math.PI * 2);
+      state.departingShips.push({
+        id: allocId(state, 'dep'),
+        asteroidId: from.id,
+        owner: factionId,
+        shipClass: cls,
+        x: center + Math.cos(slotTheta) * orbitR,
+        y: center + Math.sin(slotTheta) * orbitR,
+        z: 92,
+        vx: Math.cos(heading) * 4.2,
+        vy: Math.sin(heading) * 4.2,
+        vz: 28,
+        age: 0,
+        duration: 2.2,
+      });
+      depIdx++;
+    }
+  }
 }
 
 export function dispatchFleet(
@@ -707,19 +1079,16 @@ export function dispatchFleet(
   if (!from || !target) return { ok: false, message: 'Invalid asteroid selection.' };
   if (from.owner !== factionId) return { ok: false, message: 'You do not control the origin colony.' };
 
-  const manifest: Record<ShipClass, number> = {
-    scout: Math.max(0, Math.floor(ships.scout ?? 0)),
-    colony_ship: Math.max(0, Math.floor(ships.colony_ship ?? 0)),
-    interceptor: Math.max(0, Math.floor(ships.interceptor ?? 0)),
-    frigate: Math.max(0, Math.floor(ships.frigate ?? 0)),
-  };
+  const manifest = emptyShipBag();
+  for (const cls of SHIP_CLASS_LIST) {
+    manifest[cls] = Math.max(0, Math.floor(ships[cls] ?? 0));
+  }
 
-  const totalShips =
-    manifest.scout + manifest.colony_ship + manifest.interceptor + manifest.frigate;
+  const totalShips = totalShipsInBag(manifest);
   if (totalShips === 0) return { ok: false, message: 'No ships selected for dispatch.' };
 
-  for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
-    if (from.stationedShips[cls] < manifest[cls]) {
+  for (const cls of SHIP_CLASS_LIST) {
+    if ((from.stationedShips[cls] ?? 0) < manifest[cls]) {
       return { ok: false, message: `Not enough ${SHIPS[cls].name} stationed at ${from.name}.` };
     }
   }
@@ -736,7 +1105,7 @@ export function dispatchFleet(
 
   let minSpeed = 999;
   let totalHp = 0;
-  for (const cls of ['scout', 'colony_ship', 'interceptor', 'frigate'] as ShipClass[]) {
+  for (const cls of SHIP_CLASS_LIST) {
     if (manifest[cls] > 0) {
       from.stationedShips[cls] -= manifest[cls];
       minSpeed = Math.min(minSpeed, SHIPS[cls].speed);
@@ -744,34 +1113,11 @@ export function dispatchFleet(
     }
   }
 
-  // Spawn visual orbit-departure ships above the Colony Surface so players see them break orbit and fly off!
-  if (!Array.isArray(state.departingShips)) {
-    state.departingShips = [];
-  }
-  const heading = Math.atan2(target.y - from.y, target.x - from.x);
-  const center = (from.gridSize - 1) / 2;
-  const orbitR = from.gridSize * 0.56;
-  let depIdx = 0;
-  for (const cls of ['frigate', 'interceptor', 'colony_ship', 'scout'] as ShipClass[]) {
-    for (let k = 0; k < manifest[cls]; k++) {
-      const slotTheta = ((depIdx * 2.39996) + 0.5) % (Math.PI * 2);
-      state.departingShips.push({
-        id: allocId(state, 'dep'),
-        asteroidId: from.id,
-        owner: factionId,
-        shipClass: cls,
-        x: center + Math.cos(slotTheta) * orbitR,
-        y: center + Math.sin(slotTheta) * orbitR,
-        z: 92,
-        vx: Math.cos(heading) * 4.2,
-        vy: Math.sin(heading) * 4.2,
-        vz: 28,
-        age: 0,
-        duration: 2.2,
-      });
-      depIdx++;
-    }
-  }
+  spawnDepartingShipsVisual(state, from, target, manifest, factionId);
+
+  const cloaked = from.buildings.some(
+    (b) => b.type === 'cloak_gen' && b.buildProgress >= 1 && b.enabled && b.empDisabledTimer <= 0 && from.empStormTimer <= 0
+  );
 
   state.fleets.push({
     id: allocId(state, 'flt'),
@@ -780,6 +1126,7 @@ export function dispatchFleet(
     targetAsteroidId,
     mission,
     ships: manifest,
+    cloaked,
     x: from.x,
     y: from.y,
     speed: minSpeed,
@@ -788,22 +1135,25 @@ export function dispatchFleet(
   });
 
   if (factionId === 'player' && mission === 'attack' && target.owner && target.owner !== 'player') {
-    const tf = state.factions[target.owner];
-    tf.relationToPlayer = Math.max(-100, tf.relationToPlayer - 25);
-    tf.treatyWithPlayer = 'war';
-  } else if (factionId !== 'player' && mission === 'attack' && target.owner === 'player') {
-    pushAlert(
-      state,
-      'danger',
-      'HOSTILE FLEET INBOUND!',
-      `${state.factions[factionId].name} strike fleet heading for ${target.name}!`,
-      { asteroidId: target.id, factionId, autoPauseKind: 'danger' }
-    );
+    setFactionRelation(state, 'player', target.owner, -25);
+    setFactionTreaty(state, 'player', target.owner, 'war');
+  } else if (factionId !== 'player' && mission === 'attack' && target.owner && target.owner !== factionId) {
+    setFactionRelation(state, factionId, target.owner, -25);
+    setFactionTreaty(state, factionId, target.owner, 'war');
+    if (target.owner === 'player' && isPointInPlayerSensors(state, from.x, from.y, cloaked)) {
+      pushAlert(
+        state,
+        'danger',
+        'HOSTILE FLEET INBOUND!',
+        `${state.factions[factionId].name} strike fleet heading for ${target.name}!`,
+        { asteroidId: target.id, factionId, autoPauseKind: 'danger' }
+      );
+    }
   }
 
   return {
     ok: true,
-    message: `Dispatched ${mission.toUpperCase()} wing (${totalShips} ships) to ${target.name}.`,
+    message: `Dispatched ${cloaked ? 'CLOAKED ' : ''}${mission.toUpperCase()} wing (${totalShips} ships) to ${target.name}.`,
     sound: 'scan',
   };
 }
@@ -826,13 +1176,20 @@ export function redirectFleet(
     return { ok: false, message: `Fleet is already heading to ${target.name}.` };
   }
 
-  const hasCombat = fleet.ships.interceptor + fleet.ships.frigate > 0;
+  const hasCombat =
+    fleet.ships.interceptor +
+      fleet.ships.bomber +
+      fleet.ships.frigate +
+      fleet.ships.cruiser +
+      fleet.ships.assault_pod >
+    0;
   const hasColony = fleet.ships.colony_ship > 0;
   const hasScout = fleet.ships.scout > 0;
+  const hasCargo = fleet.mission === 'cargo' || (fleet.cargo && totalOreInBag(fleet.cargo) > 0);
 
   let nextMission: FleetInFlight['mission'];
   if (target.owner === factionId) {
-    nextMission = 'reinforce';
+    nextMission = hasCargo ? 'cargo' : 'reinforce';
   } else if (target.owner === null) {
     if (hasColony) nextMission = 'colonize';
     else if (hasScout) nextMission = 'scout';
@@ -840,16 +1197,15 @@ export function redirectFleet(
   } else {
     if (hasCombat) nextMission = 'attack';
     else if (hasScout) nextMission = 'scout';
-    else return { ok: false, message: 'Need Interceptors, Frigates, or a Scout to target a rival colony.' };
+    else return { ok: false, message: 'Need combat warships or a Scout to target a rival colony.' };
   }
 
   fleet.targetAsteroidId = target.id;
   fleet.mission = nextMission;
 
   if (factionId === 'player' && nextMission === 'attack' && target.owner && target.owner !== 'player') {
-    const tf = state.factions[target.owner];
-    tf.relationToPlayer = Math.max(-100, tf.relationToPlayer - 25);
-    tf.treatyWithPlayer = 'war';
+    setFactionRelation(state, 'player', target.owner, -25);
+    setFactionTreaty(state, 'player', target.owner, 'war');
   }
 
   return {
@@ -895,20 +1251,21 @@ export function sellOre(state: GameState, ore: OreType, amount: number): Command
   if (state.market.convoyDockedTimer <= 0) {
     return { ok: false, message: 'Wait for the TetraCorp Supply Convoy to dock (or summon emergency convoy).' };
   }
+  syncFactionOreStock(state, 'player');
   const available = Math.floor(state.factions.player.oreStock[ore]);
   const qty = Math.min(available, Math.max(0, Math.floor(amount)));
   if (qty <= 0) return { ok: false, message: 'No units available to sell.' };
 
   const unitPrice = Math.round(state.market.prices[ore] * getOreSellMultiplier(state));
   const total = qty * unitPrice;
-  state.factions.player.oreStock[ore] = Number((state.factions.player.oreStock[ore] - qty).toFixed(2));
+  spendResources(state, 'player', 0, { [ore]: qty });
   state.factions.player.credits += total;
   state.market.totalSales += total;
   state.stats.oreSoldValue += total;
 
   return {
     ok: true,
-    message: `Sold ${qty} ${ore.toUpperCase()} for +${total} Cr.`,
+    message: `Sold ${qty} ${ORES[ore].short} for +${total} Cr.`,
     sound: 'cash',
   };
 }
@@ -917,22 +1274,24 @@ export function sellAllOres(state: GameState, reserveBasic = 12): CommandResult 
   if (state.market.convoyDockedTimer <= 0) {
     return { ok: false, message: 'TetraCorp Supply Convoy is currently in transit.' };
   }
+  syncFactionOreStock(state, 'player');
   let earned = 0;
   let units = 0;
   const mult = getOreSellMultiplier(state);
+  const toSpend: Partial<OreBag> = {};
 
   for (const ore of ORE_LIST) {
     const keep = ore === 'ferrite' || ore === 'silicate' ? reserveBasic : 0;
     const sellQty = Math.max(0, Math.floor(state.factions.player.oreStock[ore]) - keep);
     if (sellQty > 0) {
-      const value = sellQty * Math.round(state.market.prices[ore] * mult);
-      state.factions.player.oreStock[ore] = Number((state.factions.player.oreStock[ore] - sellQty).toFixed(2));
-      earned += value;
+      toSpend[ore] = sellQty;
+      earned += sellQty * Math.round(state.market.prices[ore] * mult);
       units += sellQty;
     }
   }
 
   if (units === 0) return { ok: false, message: 'No surplus ores above reserve to sell.' };
+  spendResources(state, 'player', 0, toSpend);
   state.factions.player.credits += earned;
   state.market.totalSales += earned;
   state.stats.oreSoldValue += earned;
@@ -942,6 +1301,120 @@ export function sellAllOres(state: GameState, reserveBasic = 12): CommandResult 
     message: `Sold ${units} units of ore to TetraCorp for +${earned} Cr.`,
     sound: 'cash',
   };
+}
+
+export function tradeWithAlien(
+  state: GameState,
+  factionId: FactionId,
+  direction: 'sell' | 'buy',
+  ore: OreType,
+  amount: number
+): CommandResult {
+  const f = state.factions[factionId];
+  if (!f || factionId === 'player' || !f.alive) {
+    return { ok: false, message: 'Alien faction is unavailable.' };
+  }
+  if (f.treatyWithPlayer === 'war' || f.treatyWithPlayer === 'hostile') {
+    return { ok: false, message: `${f.name} refuses commerce while hostile/at war.` };
+  }
+
+  const qty = Math.max(1, Math.floor(amount));
+  const treatyMult =
+    f.treatyWithPlayer === 'alliance' ? 1.12 : f.treatyWithPlayer === 'trade' ? 1.08 : 0.96;
+  const prefMult = f.preferredOre === ore ? 1.25 : 1.0;
+
+  if (direction === 'sell') {
+    syncFactionOreStock(state, 'player');
+    const avail = Math.floor(state.factions.player.oreStock[ore]);
+    const actual = Math.min(avail, qty);
+    if (actual <= 0) return { ok: false, message: `No ${ORES[ore].short} available to sell.` };
+
+    const unitPrice = Math.round(state.market.prices[ore] * treatyMult * prefMult);
+    const total = actual * unitPrice;
+    if (f.credits < total) {
+      return { ok: false, message: `${f.name} only has ${Math.round(f.credits)} Cr available.` };
+    }
+
+    spendResources(state, 'player', 0, { [ore]: actual });
+    const theirCol = getFactionColonies(state, factionId)[0];
+    if (theirCol) {
+      theirCol.oreStock[ore] = Number((theirCol.oreStock[ore] + actual).toFixed(2));
+      syncFactionOreStock(state, factionId);
+    }
+    f.credits -= total;
+    state.factions.player.credits += total;
+    state.market.totalSales += total;
+    state.stats.oreSoldValue += total;
+    setFactionRelation(state, 'player', factionId, Math.min(3, Math.ceil(actual / 10)));
+
+    return {
+      ok: true,
+      message: `Sold ${actual} ${ORES[ore].short} to ${f.name} for +${total} Cr${f.preferredOre === ore ? ' (Preferred Ore +25%!)' : ''}.`,
+      sound: 'cash',
+    };
+  } else {
+    syncFactionOreStock(state, factionId);
+    const theirAvail = Math.floor(f.oreStock[ore]);
+    const actual = Math.min(theirAvail, qty);
+    if (actual <= 0) {
+      return { ok: false, message: `${f.name} has no ${ORES[ore].short} to export.` };
+    }
+    const buyMult = f.treatyWithPlayer === 'alliance' ? 1.05 : f.treatyWithPlayer === 'trade' ? 1.12 : 1.28;
+    const unitPrice = Math.round(state.market.prices[ore] * buyMult);
+    const total = actual * unitPrice;
+    if (state.factions.player.credits < total) {
+      return { ok: false, message: `Need ${total} Cr to buy ${actual} ${ORES[ore].short}.` };
+    }
+    const depot =
+      getFactionColonies(state, 'player').find((c) => c.logisticsRole === 'depot') ??
+      getFactionColonies(state, 'player')[0];
+    if (!depot) return { ok: false, message: 'No player colony available to receive cargo.' };
+
+    spendResources(state, factionId, 0, { [ore]: actual });
+    state.factions.player.credits -= total;
+    f.credits += total;
+    depot.oreStock[ore] = Number((depot.oreStock[ore] + actual).toFixed(2));
+    syncFactionOreStock(state, 'player');
+    setFactionRelation(state, 'player', factionId, 1);
+
+    return {
+      ok: true,
+      message: `Bought ${actual} ${ORES[ore].short} from ${f.name} (-${total} Cr) → delivered to ${depot.name}.`,
+      sound: 'cash',
+    };
+  }
+}
+
+export function buyAlienBlueprint(
+  state: GameState,
+  factionId: FactionId,
+  blueprintId: BlueprintId
+): CommandResult {
+  const f = state.factions[factionId];
+  if (!f || factionId === 'player' || !f.alive) {
+    return { ok: false, message: 'Alien faction is unavailable.' };
+  }
+  if (f.treatyWithPlayer !== 'trade' && f.treatyWithPlayer !== 'alliance') {
+    return { ok: false, message: `Need a Trade Pact or Alliance with ${f.name} to trade blueprints.` };
+  }
+  if (!f.blueprints.includes(blueprintId)) {
+    return { ok: false, message: `${f.name} does not possess this blueprint.` };
+  }
+  if (state.factions.player.blueprints.includes(blueprintId)) {
+    return { ok: false, message: 'Blueprint already licensed.' };
+  }
+  const def = BLUEPRINTS[blueprintId];
+  const discount = f.treatyWithPlayer === 'alliance' ? 0.8 : 0.9;
+  const price = Math.round(def.costCredits * discount);
+  if (state.factions.player.credits < price) {
+    return { ok: false, message: `Need ${price} Cr to purchase ${def.name} from ${f.name}.` };
+  }
+  state.factions.player.credits -= price;
+  f.credits += price;
+  state.factions.player.blueprints.push(blueprintId);
+  setFactionRelation(state, 'player', factionId, 4);
+  pushAlert(state, 'success', 'Alien Tech Acquired', `Purchased ${def.name} from ${f.name} for ${price} Cr.`);
+  return { ok: true, message: `Purchased ${def.name} from ${f.name} (${price} Cr)!`, sound: 'complete' };
 }
 
 export function buyBlueprint(state: GameState, blueprintId: BlueprintId): CommandResult {
@@ -959,10 +1432,141 @@ export function buyBlueprint(state: GameState, blueprintId: BlueprintId): Comman
   return { ok: true, message: `Licensed ${def.name}!`, sound: 'complete' };
 }
 
+export function hireAgent(
+  state: GameState,
+  agentId: string,
+  asteroidId?: string
+): CommandResult {
+  const ag = (state.agents ?? []).find((a) => a.id === agentId);
+  if (!ag) return { ok: false, message: 'Agent not found.' };
+  if (ag.status !== 'available') return { ok: false, message: `${ag.name} is already on payroll.` };
+  if (state.factions.player.credits < ag.hireCost) {
+    return { ok: false, message: `Need ${ag.hireCost} Cr signing bonus.` };
+  }
+  const home =
+    (asteroidId ? state.asteroids.find((a) => a.id === asteroidId && a.owner === 'player') : null) ??
+    getFactionColonies(state, 'player')[0];
+  if (!home) return { ok: false, message: 'No player colony available to station agent.' };
+
+  state.factions.player.credits -= ag.hireCost;
+  ag.status = 'stationed';
+  ag.asteroidId = home.id;
+  ag.targetAsteroidId = null;
+  ag.transitTimer = 0;
+
+  // Keep legacy advisor flag synced for compatibility
+  const advMap: Partial<Record<AgentEntity['role'], AdvisorId>> = {
+    engineer: 'engineer',
+    geologist: 'miner',
+    tactician: 'tactician',
+    spy: 'spymaster',
+    diplomat: 'broker',
+  };
+  const mappedAdv = advMap[ag.role];
+  if (mappedAdv && !state.market.hiredAdvisors.includes(mappedAdv)) {
+    state.market.hiredAdvisors.push(mappedAdv);
+  }
+
+  pushAlert(
+    state,
+    'success',
+    `${AGENT_ROLES[ag.role].label} Recruited`,
+    `${ag.name} (Skill ★${ag.skill}) stationed at ${home.name}.`,
+    { asteroidId: home.id }
+  );
+  return { ok: true, message: `Recruited ${ag.name} → stationed at ${home.name}.`, sound: 'complete' };
+}
+
+export function assignAgent(
+  state: GameState,
+  agentId: string,
+  targetAsteroidId: string
+): CommandResult {
+  const ag = (state.agents ?? []).find((a) => a.id === agentId);
+  if (!ag) return { ok: false, message: 'Agent not found.' };
+  if (ag.status === 'available' || ag.status === 'captured') {
+    return { ok: false, message: `${ag.name} cannot be reassigned right now.` };
+  }
+  const target = state.asteroids.find((a) => a.id === targetAsteroidId);
+  if (!target || !target.owner) {
+    return { ok: false, message: 'Agents can only be assigned to colonized asteroids.' };
+  }
+  if (target.owner !== 'player' && ag.role !== 'spy') {
+    return { ok: false, message: 'Only Covert Agents (SPY) can infiltrate alien colonies!' };
+  }
+  if (ag.asteroidId === target.id && ag.status !== 'in_transit') {
+    return { ok: false, message: `${ag.name} is already at ${target.name}.` };
+  }
+
+  const fromAst = ag.asteroidId ? state.asteroids.find((a) => a.id === ag.asteroidId) : null;
+  const dist = fromAst ? Math.hypot(target.x - fromAst.x, target.y - fromAst.y) : 160;
+  ag.status = 'in_transit';
+  ag.targetAsteroidId = target.id;
+  ag.transitTimer = Math.max(6, Math.min(28, Math.round(dist / 26)));
+
+  return {
+    ok: true,
+    message:
+      target.owner === 'player'
+        ? `${ag.name} departing by courier for ${target.name} (~${ag.transitTimer}s).`
+        : `${ag.name} infiltrating ${target.name} undercover (~${ag.transitTimer}s)!`,
+    sound: 'scan',
+  };
+}
+
+export function ransomAgent(state: GameState, agentId: string): CommandResult {
+  const ag = (state.agents ?? []).find((a) => a.id === agentId);
+  if (!ag || ag.status !== 'captured') return { ok: false, message: 'Agent is not held captive.' };
+  const cost = Math.max(250, ag.ransomCost);
+  if (state.factions.player.credits < cost) {
+    return { ok: false, message: `Need ${cost} Cr to ransom ${ag.name}.` };
+  }
+  const home = getFactionColonies(state, 'player')[0];
+  if (!home) return { ok: false, message: 'No colony to return agent to.' };
+
+  state.factions.player.credits -= cost;
+  if (ag.capturedBy && state.factions[ag.capturedBy]) {
+    state.factions[ag.capturedBy].credits += cost;
+  }
+  ag.status = 'stationed';
+  ag.asteroidId = home.id;
+  ag.targetAsteroidId = null;
+  ag.capturedBy = null;
+  ag.ransomCost = 0;
+  return { ok: true, message: `Ransomed ${ag.name} for ${cost} Cr! Returned to ${home.name}.`, sound: 'cash' };
+}
+
+export function dismissAgent(state: GameState, agentId: string): CommandResult {
+  const ag = (state.agents ?? []).find((a) => a.id === agentId);
+  if (!ag || ag.status === 'available') return { ok: false, message: 'Agent is not on staff.' };
+  ag.status = 'available';
+  ag.asteroidId = null;
+  ag.targetAsteroidId = null;
+  ag.capturedBy = null;
+  ag.ransomCost = 0;
+  return { ok: true, message: `Dismissed ${ag.name} from service.`, sound: 'click' };
+}
+
 export function hireAdvisor(state: GameState, advisorId: AdvisorId): CommandResult {
   if (state.market.hiredAdvisors.includes(advisorId)) {
     return { ok: false, message: 'Advisor already on staff.' };
   }
+  const roleMap: Record<AdvisorId, AgentEntity['role']> = {
+    engineer: 'engineer',
+    miner: 'geologist',
+    tactician: 'tactician',
+    spymaster: 'spy',
+    broker: 'diplomat',
+  };
+  const match = (state.agents ?? []).find((a) => a.role === roleMap[advisorId] && a.status === 'available');
+  if (match) {
+    const res = hireAgent(state, match.id);
+    if (res.ok && !state.market.hiredAdvisors.includes(advisorId)) {
+      state.market.hiredAdvisors.push(advisorId);
+    }
+    return res;
+  }
+
   const def = ADVISORS[advisorId];
   if (state.factions.player.credits < def.hireCost) {
     return { ok: false, message: `Need ${def.hireCost} Cr signing bonus.` };
@@ -1015,24 +1619,27 @@ export interface DiplomaticProposalAssessment {
 export function getFactionMilitaryPower(state: GameState, factionId: FactionId): number {
   let power = 0;
   for (const ast of getFactionColonies(state, factionId)) {
-    power += 40; // colony baseline
-    power += ast.stationedShips.scout * 5;
-    power += ast.stationedShips.interceptor * 28;
-    power += ast.stationedShips.frigate * 75;
-    power += (ast.missiles.standard + ast.missiles.emp * 1.4 + ast.missiles.cluster * 1.6 + ast.missiles.nuclear * 2.5) * 20;
+    power += 40;
+    for (const cls of SHIP_CLASS_LIST) {
+      power += (ast.stationedShips[cls] ?? 0) * SHIPS[cls].attack;
+    }
+    for (const wh of WARHEAD_LIST) {
+      power += (ast.missiles[wh] ?? 0) * (WARHEADS[wh].damage * 0.22 + 12);
+    }
     power += ast.buildings.filter((b) => b.type === 'defense_laser' && b.buildProgress >= 1).length * 22;
+    power += ast.buildings.filter((b) => b.type === 'flak_battery' && b.buildProgress >= 1).length * 36;
     power += ast.shieldMax * 0.25;
   }
   for (const flt of state.fleets) {
     if (flt.owner !== factionId) continue;
-    power += flt.ships.interceptor * 28 + flt.ships.frigate * 75;
+    for (const cls of SHIP_CLASS_LIST) {
+      power += (flt.ships[cls] ?? 0) * SHIPS[cls].attack;
+    }
   }
   for (const btl of state.battles ?? []) {
     for (const s of btl.ships) {
       if (s.owner !== factionId || s.hp <= 0) continue;
-      if (s.shipClass === 'scout') power += 5;
-      else if (s.shipClass === 'interceptor') power += 28;
-      else if (s.shipClass === 'frigate') power += 75;
+      power += SHIPS[s.shipClass].attack;
     }
   }
   return Math.round(power);
@@ -1075,7 +1682,7 @@ export function evaluateDiplomaticProposal(
     risksText: '',
     allowed: true,
     costCredits: 0,
-    deliberationSeconds: 28,
+    deliberationSeconds: 44,
     factors: [],
     score: 0,
     chancePct: 50,
@@ -1123,7 +1730,7 @@ export function evaluateDiplomaticProposal(
     base.benefitsText = 'Raises relations by +12 to +18 (scaled by faction temperament) once delivered.';
     base.risksText = 'Costs 300 Cr upfront. Enforces a 25-day cooldown between aid shipments.';
     base.costCredits = 300;
-    base.deliberationSeconds = 20;
+    base.deliberationSeconds = 36;
     base.chancePct = f.treatyWithPlayer === 'war' ? 35 : 95;
     base.outlookLabel = f.treatyWithPlayer === 'war' ? 'UNLIKELY' : 'CERTAIN';
     factors.push({
@@ -1144,22 +1751,20 @@ export function evaluateDiplomaticProposal(
     return base;
   }
 
-  // Cooldown check for treaty/tribute proposals after recent rejection
   if (base.allowed && f.proposalCooldownDays > 0 && action !== 'peace') {
     base.allowed = false;
     base.blockReason = `${f.name} council is in recess after recent talks (${Math.ceil(f.proposalCooldownDays)}d).`;
   }
 
-  // Shared real strategic factors
   const relFactor = Math.round(f.relationToPlayer * 0.65);
   factors.push({ label: `Current Relations (${Math.round(f.relationToPlayer)})`, delta: relFactor });
 
   if (action === 'trade') {
     base.title = `Propose Trade Pact to ${f.name}`;
-    base.summary = `Open shared shipping lanes and tariff exemptions between TetraCorp and ${f.name}.`;
-    base.benefitsText = '+6 Cr/day trade dividend, +6% ore sale prices, and +8 relations upon ratification.';
+    base.summary = `Open shared shipping lanes, direct alien ore/blueprint exchange, and tariff exemptions with ${f.name}.`;
+    base.benefitsText = '+6 Cr/day dividend, +6% ore prices, unlocks Alien Blueprint trading, +8 relations.';
     base.risksText = 'Rejection incurs a brief diplomatic cooldown and -4 relations.';
-    base.deliberationSeconds = 24;
+    base.deliberationSeconds = 40;
 
     if (base.allowed && f.treatyWithPlayer === 'war') {
       base.allowed = false;
@@ -1172,12 +1777,14 @@ export function evaluateDiplomaticProposal(
           : `Superseded by active ${f.treatyWithPlayer.replace('_', ' ').toUpperCase()} treaty.`;
     }
 
-    if (f.personality === 'mercantile') factors.push({ label: 'Rigellian Mercantile Doctrine', delta: 18 });
+    if (f.personality === 'mercantile') factors.push({ label: 'Mercantile Doctrine', delta: 18 });
+    if (f.personality === 'xenobio') factors.push({ label: 'Zephyri Scientific Exchange', delta: 10 });
+    if (f.personality === 'industrial') factors.push({ label: 'Krellian Ore Demand', delta: 8 });
     if (f.personality === 'shadow') factors.push({ label: 'Vexari Commercial Opportunism', delta: 8 });
     if (f.personality === 'hive') factors.push({ label: 'Mauna Xenophobia', delta: -12 });
     if (f.personality === 'raider') factors.push({ label: 'Brak Disdain for Merchants', delta: -16 });
-    if (hasAdvisor(state, 'broker')) factors.push({ label: 'TetraCorp Broker Envoy', delta: 12 });
-    if (closestDist < 420) {
+    if (hasAdvisor(state, 'broker')) factors.push({ label: 'Trade Envoy Bonus', delta: 12 });
+    if (closestDist < 480) {
       factors.push({
         label: f.personality === 'hive' ? 'Border Encroachment' : 'Close Trade Lanes',
         delta: f.personality === 'hive' ? -10 : 8,
@@ -1189,7 +1796,7 @@ export function evaluateDiplomaticProposal(
     base.summary = `Establish mutual border guarantees and missile-free buffer zones with ${f.name}.`;
     base.benefitsText = 'Deters hostile raids/tribute demands, preserves trade, and grants +8 relations once ratified.';
     base.risksText = 'Cannot be re-signed while active. Rejection sets a 16-day council cooldown.';
-    base.deliberationSeconds = 30;
+    base.deliberationSeconds = 48;
 
     if (base.allowed && f.treatyWithPlayer === 'war') {
       base.allowed = false;
@@ -1206,16 +1813,16 @@ export function evaluateDiplomaticProposal(
     if (powerRatio >= 1.25) factors.push({ label: 'Your Military Deterrence', delta: 14 });
     else if (powerRatio < 0.7) factors.push({ label: 'Perceived Military Weakness', delta: -12 });
     if (f.personality === 'raider') factors.push({ label: 'Brak Warclan Aggression', delta: -14 });
-    if (f.personality === 'hive' && closestDist < 380) {
+    if (f.personality === 'hive' && closestDist < 440) {
       factors.push({ label: 'Territorial Border Friction', delta: -14 });
     }
     factors.push({ label: 'Treaty Scrutiny', delta: -22 });
   } else if (action === 'alliance') {
     base.title = `Propose Full Sector Alliance to ${f.name}`;
     base.summary = `Bind TetraCorp and ${f.name} into a permanent strategic alliance toward Sector Hegemony.`;
-    base.benefitsText = '+10 Cr/day joint commerce, +6% ore prices, ends hostile spying, and counts toward Hegemony Victory.';
+    base.benefitsText = '+10 Cr/day joint commerce, +6% ore prices, -20% alien tech discount, counts toward Hegemony Victory.';
     base.risksText = 'High trust bar — requires strong relations, prior treaties, and credible fleet strength.';
-    base.deliberationSeconds = 36;
+    base.deliberationSeconds = 56;
 
     if (base.allowed && f.treatyWithPlayer === 'war') {
       base.allowed = false;
@@ -1232,8 +1839,8 @@ export function evaluateDiplomaticProposal(
     if (powerRatio >= 1.1) factors.push({ label: 'Credible Fleet Partner', delta: 10 });
     else factors.push({ label: 'Insufficient Military Weight', delta: -12 });
 
-    if (f.personality === 'mercantile') factors.push({ label: 'Rigellian Cooperative Ethos', delta: 8 });
-    if (f.personality === 'hive') factors.push({ label: 'Mauna Isolationism', delta: -14 });
+    if (f.personality === 'mercantile') factors.push({ label: 'Cooperative Ethos', delta: 8 });
+    if (f.personality === 'hive') factors.push({ label: 'Hive Isolationism', delta: -14 });
     if (f.personality === 'shadow') factors.push({ label: 'Vexari Distrust of Commitments', delta: -12 });
     factors.push({ label: 'Alliance Commitment Bar', delta: -42 });
   } else if (action === 'peace') {
@@ -1244,7 +1851,7 @@ export function evaluateDiplomaticProposal(
     base.benefitsText = 'Ends active war and restores Neutral status (+25 relations).';
     base.risksText = `${peaceFee} Cr escrowed during talks (fully refunded if ${f.name} rejects peace).`;
     base.costCredits = peaceFee;
-    base.deliberationSeconds = 28;
+    base.deliberationSeconds = 44;
 
     if (base.allowed && f.treatyWithPlayer !== 'war') {
       base.allowed = false;
@@ -1263,9 +1870,9 @@ export function evaluateDiplomaticProposal(
   } else if (action === 'demand_tribute') {
     base.title = `Demand Tribute from ${f.name}`;
     base.summary = `Issue an ultimatum demanding sector protection payments backed by your fleet strength.`;
-    base.benefitsText = 'If intimidated, yields 200–450 Cr from their treasury.';
-    base.risksText = 'Immediately damages relations (-18). Refusal risks an outright declaration of war!';
-    base.deliberationSeconds = 22;
+    base.benefitsText = 'If intimidated, yields 220–520 Cr from their treasury.';
+    base.risksText = 'Immediately damages relations (-14). Refusal risks an outright declaration of war!';
+    base.deliberationSeconds = 36;
 
     if (powerRatio >= 1.7) factors.push({ label: 'Overwhelming Military Superiority', delta: 38 });
     else if (powerRatio >= 1.25) factors.push({ label: 'Superior Military Force', delta: 16 });
@@ -1274,12 +1881,13 @@ export function evaluateDiplomaticProposal(
     if (playerCols > theirCols) factors.push({ label: `Colony Advantage (${playerCols} vs ${theirCols})`, delta: 14 });
     if (f.credits < 260) factors.push({ label: 'Low Enemy Treasury', delta: -24 });
     if (f.personality === 'raider') factors.push({ label: 'Brak Defiance', delta: -28 });
-    if (f.personality === 'mercantile') factors.push({ label: 'Pragmatic Risk Aversion', delta: 10 });
+    if (f.personality === 'mercantile' || f.personality === 'xenobio') {
+      factors.push({ label: 'Pragmatic Risk Aversion', delta: 10 });
+    }
     factors.push({ label: 'Diplomatic Resentment', delta: -18 });
   }
 
   const score = factors.reduce((acc, item) => acc + item.delta, 0);
-  // Convert score into smooth probability (score 0 => 50%, +35 => ~85%, -35 => ~15%)
   const chancePct = Math.max(5, Math.min(95, Math.round(50 + score * 1.05)));
   const outlookLabel: DiplomaticProposalAssessment['outlookLabel'] =
     chancePct >= 80
@@ -1311,25 +1919,22 @@ export function sendDiplomaticProposal(
 
   const f = state.factions[factionId];
 
-  // Unilateral declaration of war takes effect immediately upon player confirmation
   if (action === 'declare_war') {
     state.pendingProposals = state.pendingProposals.filter((p) => p.targetFaction !== factionId);
-    f.treatyWithPlayer = 'war';
-    f.relationToPlayer = Math.max(-100, f.relationToPlayer - 50);
+    setFactionTreaty(state, 'player', factionId, 'war');
+    setFactionRelation(state, 'player', factionId, -50);
     pushAlert(state, 'warning', `War Declared on ${f.name}`, 'All treaties terminated. Expect retaliation.', {
       factionId,
     });
     return { ok: true, message: `Declared war on ${f.name}!`, sound: 'alert' };
   }
 
-  // Escrow upfront credits if applicable
   if (assessment.costCredits > 0) {
     state.factions.player.credits = Math.max(0, state.factions.player.credits - assessment.costCredits);
   }
 
-  // Demanding tribute immediately sours relations even while they deliberate
   if (action === 'demand_tribute') {
-    f.relationToPlayer = Math.max(-100, f.relationToPlayer - 14);
+    setFactionRelation(state, 'player', factionId, -14);
   }
 
   state.pendingProposals.push({
@@ -1363,7 +1968,6 @@ export function resolvePendingProposal(
     return { sound: 'click', accepted: false };
   }
 
-  // Temporarily exclude this proposal while evaluating live strategic factors
   const prevPending = state.pendingProposals;
   state.pendingProposals = prevPending.filter((p) => p.id !== proposal.id);
   const live = evaluateDiplomaticProposal(state, proposal.targetFaction, proposal.action);
@@ -1376,9 +1980,9 @@ export function resolvePendingProposal(
     if (accepted) {
       f.credits += proposal.offeredCredits;
       const gain = f.personality === 'mercantile' ? 18 : f.personality === 'hive' ? 12 : 15;
-      f.relationToPlayer = Math.min(100, f.relationToPlayer + gain);
+      setFactionRelation(state, 'player', f.id, gain);
       if (f.treatyWithPlayer === 'hostile' && f.relationToPlayer >= -15) {
-        f.treatyWithPlayer = 'neutral';
+        setFactionTreaty(state, 'player', f.id, 'neutral');
       }
       const text = `${f.name} accepted your ${proposal.offeredCredits} Cr aid convoy. Bilateral relations improved (+${gain}).`;
       state.diplomaticInbox.unshift({
@@ -1395,7 +1999,6 @@ export function resolvePendingProposal(
       });
       return { sound: 'hail', accepted: true };
     } else {
-      // War-time refusal returns the convoy credits
       state.factions.player.credits += proposal.offeredCredits;
       const text = `${f.name} turned back your aid freighter amidst ongoing hostilities. Credits returned.`;
       state.diplomaticInbox.unshift({
@@ -1416,10 +2019,10 @@ export function resolvePendingProposal(
 
   if (proposal.action === 'trade') {
     if (accepted && f.treatyWithPlayer !== 'war' && (TREATY_RANK[f.treatyWithPlayer] ?? 0) < TREATY_RANK.trade) {
-      f.treatyWithPlayer = 'trade';
-      f.relationToPlayer = Math.min(100, f.relationToPlayer + 8);
+      setFactionTreaty(state, 'player', f.id, 'trade');
+      setFactionRelation(state, 'player', f.id, 8);
       f.proposalCooldownDays = 10;
-      const text = `${f.name} ratified your Trade Pact! Shared commerce yields +6 Cr/day and +6% ore prices.`;
+      const text = `${f.name} ratified your Trade Pact! Shared commerce yields +6 Cr/day, +6% ore prices, and direct tech exchange.`;
       state.diplomaticInbox.unshift({
         id: allocId(state, 'msg'),
         from: f.id,
@@ -1440,8 +2043,8 @@ export function resolvePendingProposal(
       f.treatyWithPlayer !== 'war' &&
       (TREATY_RANK[f.treatyWithPlayer] ?? 0) < TREATY_RANK.non_aggression
     ) {
-      f.treatyWithPlayer = 'non_aggression';
-      f.relationToPlayer = Math.min(100, f.relationToPlayer + 8);
+      setFactionTreaty(state, 'player', f.id, 'non_aggression');
+      setFactionRelation(state, 'player', f.id, 8);
       f.proposalCooldownDays = 12;
       const text = `${f.name} council ratified the Non-Aggression Pact. Mutual borders are now formally recognized.`;
       state.diplomaticInbox.unshift({
@@ -1460,8 +2063,8 @@ export function resolvePendingProposal(
     }
   } else if (proposal.action === 'alliance') {
     if (accepted && f.treatyWithPlayer !== 'war' && f.treatyWithPlayer !== 'alliance') {
-      f.treatyWithPlayer = 'alliance';
-      f.relationToPlayer = Math.min(100, f.relationToPlayer + 12);
+      setFactionTreaty(state, 'player', f.id, 'alliance');
+      setFactionRelation(state, 'player', f.id, 12);
       f.proposalCooldownDays = 15;
       const text = `${f.name} agreed to a Full Sector Alliance! Joint commerce pays +10 Cr/day and unites our sector charter.`;
       state.diplomaticInbox.unshift({
@@ -1481,8 +2084,8 @@ export function resolvePendingProposal(
   } else if (proposal.action === 'peace') {
     if (accepted && f.treatyWithPlayer === 'war') {
       f.credits += proposal.offeredCredits;
-      f.treatyWithPlayer = 'neutral';
-      f.relationToPlayer = Math.max(-15, f.relationToPlayer + 25);
+      setFactionTreaty(state, 'player', f.id, 'neutral');
+      setFactionRelation(state, 'player', f.id, Math.max(-15, f.relationToPlayer + 25), 'exact');
       f.proposalCooldownDays = 12;
       const text = `${f.name} accepted your ceasefire terms (${proposal.offeredCredits} Cr reparations). Hostilities have ceased.`;
       state.diplomaticInbox.unshift({
@@ -1499,7 +2102,6 @@ export function resolvePendingProposal(
       });
       return { sound: 'complete', accepted: true };
     } else {
-      // Refund escrowed peace reparations on rejection
       state.factions.player.credits += proposal.offeredCredits;
       f.proposalCooldownDays = 14;
       const text = `${f.name} rejected your ceasefire offer! Escrowed ${proposal.offeredCredits} Cr reparations were returned.`;
@@ -1520,7 +2122,7 @@ export function resolvePendingProposal(
   } else if (proposal.action === 'demand_tribute') {
     f.proposalCooldownDays = 18;
     if (accepted && f.credits >= 200) {
-      const tribute = Math.min(450, Math.max(200, Math.round(f.credits * 0.28)));
+      const tribute = Math.min(520, Math.max(220, Math.round(f.credits * 0.28)));
       f.credits -= tribute;
       state.factions.player.credits += tribute;
       const text = `Intimidated by your fleet strength, ${f.name} wired ${tribute} Cr in tribute!`;
@@ -1538,8 +2140,8 @@ export function resolvePendingProposal(
       });
       return { sound: 'cash', accepted: true };
     } else {
-      f.relationToPlayer = Math.max(-100, f.relationToPlayer - 10);
-      if (f.relationToPlayer <= -45) f.treatyWithPlayer = 'war';
+      setFactionRelation(state, 'player', f.id, -10);
+      if (f.relationToPlayer <= -45) setFactionTreaty(state, 'player', f.id, 'war');
       const text = `${f.name} flatly refused your tribute ultimatum${f.treatyWithPlayer === 'war' ? ' and mobilized for WAR!' : '!'}`;
       state.diplomaticInbox.unshift({
         id: allocId(state, 'msg'),
@@ -1557,9 +2159,8 @@ export function resolvePendingProposal(
     }
   }
 
-  // Generic rejection for trade / non_aggression / alliance
   f.proposalCooldownDays = 16;
-  f.relationToPlayer = Math.max(-100, f.relationToPlayer - 4);
+  setFactionRelation(state, 'player', f.id, -4);
   const labelMap: Record<DiplomaticActionType, string> = {
     gift: 'diplomatic aid',
     trade: 'Trade Pact',
@@ -1606,30 +2207,30 @@ export function respondDiplomaticMessage(
       }
       state.factions.player.credits -= amt;
       f.credits += amt;
-      f.relationToPlayer = Math.min(100, f.relationToPlayer + 20);
-      if (f.treatyWithPlayer === 'war') f.treatyWithPlayer = 'neutral';
+      setFactionRelation(state, 'player', f.id, 20);
+      if (f.treatyWithPlayer === 'war') setFactionTreaty(state, 'player', f.id, 'neutral');
       return { ok: true, message: `Paid ${amt} Cr tribute to ${f.name}.`, sound: 'cash' };
     } else {
-      f.relationToPlayer = Math.max(-100, f.relationToPlayer - 20);
-      if (f.relationToPlayer <= -40) f.treatyWithPlayer = 'war';
+      setFactionRelation(state, 'player', f.id, -20);
+      if (f.relationToPlayer <= -40) setFactionTreaty(state, 'player', f.id, 'war');
       return { ok: true, message: `Refused ${f.name}'s demand!`, sound: 'alert' };
     }
   }
 
   if (msg.kind === 'offer_trade') {
     if (accept) {
-      f.treatyWithPlayer = 'trade';
-      f.relationToPlayer = Math.min(100, f.relationToPlayer + 15);
+      setFactionTreaty(state, 'player', f.id, 'trade');
+      setFactionRelation(state, 'player', f.id, 15);
       return { ok: true, message: `Accepted Trade Pact with ${f.name}!`, sound: 'complete' };
     }
-    f.relationToPlayer = Math.max(-100, f.relationToPlayer - 6);
+    setFactionRelation(state, 'player', f.id, -6);
     return { ok: true, message: `Declined ${f.name}'s trade offer.`, sound: 'click' };
   }
 
   if (msg.kind === 'offer_peace') {
     if (accept) {
-      f.treatyWithPlayer = 'neutral';
-      f.relationToPlayer = Math.max(-10, f.relationToPlayer + 28);
+      setFactionTreaty(state, 'player', f.id, 'neutral');
+      setFactionRelation(state, 'player', f.id, Math.max(-10, f.relationToPlayer + 28), 'exact');
       return { ok: true, message: `Signed peace treaty with ${f.name}.`, sound: 'hail' };
     }
     return { ok: true, message: `Rejected ${f.name}'s peace overture.`, sound: 'click' };
@@ -1641,15 +2242,35 @@ export function respondDiplomaticMessage(
 export function executeEspionage(
   state: GameState,
   targetAsteroidId: string,
-  op: EspionageOpType
+  op: EspionageOpType,
+  agentId?: string
 ): CommandResult {
   const target = state.asteroids.find((a) => a.id === targetAsteroidId);
   if (!target || !target.owner || target.owner === 'player') {
     return { ok: false, message: 'Select an alien-controlled asteroid.' };
   }
+
+  const undercoverAgent =
+    (agentId
+      ? (state.agents ?? []).find(
+          (a) => a.id === agentId && a.role === 'spy' && a.status === 'undercover' && a.asteroidId === target.id
+        )
+      : (state.agents ?? []).find(
+          (a) => a.role === 'spy' && a.status === 'undercover' && a.asteroidId === target.id
+        )) ?? null;
+
   const hasArray = countFactionBuildings(state, 'player', 'spy_uplink') > 0;
-  if (!hasArray && op !== 'recon') {
-    return { ok: false, message: 'Build a Subspace Intel Array to run offensive espionage ops.' };
+  if (!hasArray && !undercoverAgent && op !== 'recon') {
+    return {
+      ok: false,
+      message: 'Build a Subspace Intel Array or infiltrate a Covert Agent (SPY) onto the target rock.',
+    };
+  }
+  if (undercoverAgent && undercoverAgent.cooldown > 0) {
+    return {
+      ok: false,
+      message: `${undercoverAgent.name} is laying low (${Math.ceil(undercoverAgent.cooldown)}s cooldown).`,
+    };
   }
 
   const def = ESPIONAGE_OPS[op];
@@ -1662,27 +2283,37 @@ export function executeEspionage(
   const enemyHasCounterIntel = target.buildings.some(
     (b) => b.type === 'spy_uplink' && b.buildProgress >= 1 && b.enabled
   );
+  const enemyHasSecurity = target.buildings.some(
+    (b) => b.type === 'security_hq' && b.buildProgress >= 1 && b.enabled
+  );
 
-  const spyBonus = hasAdvisor(state, 'spymaster') ? 0.25 : 0;
-  const arrayBonus = Math.min(0.18, countFactionBuildings(state, 'player', 'spy_uplink') * 0.08);
-  const counterPenalty = enemyHasCounterIntel ? 0.2 : 0;
-  const successProb = Math.max(0.12, Math.min(0.95, def.baseSuccess + spyBonus + arrayBonus - counterPenalty));
+  const agentSkillBonus = undercoverAgent ? 0.08 * undercoverAgent.skill : hasAdvisor(state, 'spymaster') ? 0.2 : 0;
+  const arrayBonus = Math.min(0.16, countFactionBuildings(state, 'player', 'spy_uplink') * 0.08);
+  const counterPenalty = (enemyHasCounterIntel ? 0.18 : 0) + (enemyHasSecurity ? 0.12 : 0);
+  const successProb = Math.max(0.12, Math.min(0.95, def.baseSuccess + agentSkillBonus + arrayBonus - counterPenalty));
 
-  const detectReduction = hasAdvisor(state, 'spymaster') ? 0.65 : 1.0;
-  const detectProb = Math.min(0.92, (def.detectChance + (enemyHasCounterIntel ? 0.2 : 0)) * detectReduction);
+  const detectReduction = undercoverAgent ? Math.max(0.45, 1 - undercoverAgent.skill * 0.11) : hasAdvisor(state, 'spymaster') ? 0.65 : 1.0;
+  const detectProb = Math.min(
+    0.92,
+    (def.detectChance + (enemyHasCounterIntel ? 0.18 : 0) + (enemyHasSecurity ? 0.12 : 0)) * detectReduction
+  );
 
   const succeeded = state.isDemoMode ? true : Math.random() < successProb;
   const detected = state.isDemoMode ? false : Math.random() < detectProb;
+
+  if (undercoverAgent) {
+    undercoverAgent.cooldown = 32;
+  }
 
   let outcomeText = '';
   if (succeeded) {
     state.stats.espionageSuccesses += 1;
     if (op === 'recon') {
       target.scannedByPlayer = true;
-      target.intelTimer = 360; // 90 days
+      target.intelTimer = 360;
       outcomeText = `Intel tap active on ${target.name} for 90 days.`;
     } else if (op === 'sabotage_power') {
-      target.empStormTimer = Math.max(target.empStormTimer, 24);
+      target.empStormTimer = Math.max(target.empStormTimer, 45);
       target.shieldCurrent = 0;
       recomputeColonyStats(target);
       addEffect(state, {
@@ -1694,7 +2325,7 @@ export function executeEspionage(
         radius: target.radius * 2.2,
         duration: 1.2,
       });
-      outcomeText = `Grid Overload succeeded! ${target.name} shields & power disrupted for 24s.`;
+      outcomeText = `Grid Overload succeeded! ${target.name} shields & power disrupted for 45s.`;
     } else if (op === 'steal_credits') {
       const stolen = Math.min(Math.max(250, enemyFaction.credits), 350 + Math.floor(Math.random() * 400));
       enemyFaction.credits = Math.max(0, enemyFaction.credits - stolen);
@@ -1709,29 +2340,36 @@ export function executeEspionage(
         state.factions.player.blueprints.push(bp);
         outcomeText = `Exfiltrated blueprint: ${BLUEPRINTS[bp].name}!`;
       } else {
-        // Fallback: bonus credits for raw research data
         state.factions.player.credits += 380;
         outcomeText = `No unique blueprints found, but sold stolen lab data for +380 Cr.`;
       }
     } else if (op === 'incite_unrest') {
       target.morale = Math.max(10, target.morale - 35);
+      target.crimeLevel = Math.min(100, (target.crimeLevel ?? 0) + 45);
       const nonHub = target.buildings.filter((b) => b.type !== 'command_hub');
       if (nonHub.length > 0) {
         const victim = nonHub[Math.floor(Math.random() * nonHub.length)];
         victim.hp = Math.max(15, victim.hp - Math.round(victim.maxHp * 0.55));
       }
-      outcomeText = `Mutiny incited on ${target.name}! Morale plunged and infrastructure damaged.`;
+      outcomeText = `Mutiny incited on ${target.name}! Crime spiked, morale plunged, and infrastructure damaged.`;
     }
   } else {
     outcomeText = `Covert op (${def.name}) failed on ${target.name}.`;
   }
 
   if (detected) {
-    enemyFaction.relationToPlayer = Math.max(-100, enemyFaction.relationToPlayer - 22);
+    setFactionRelation(state, 'player', target.owner, -22);
     if (enemyFaction.relationToPlayer <= -48) {
-      enemyFaction.treatyWithPlayer = 'war';
+      setFactionTreaty(state, 'player', target.owner, 'war');
     }
-    outcomeText += ` Agents were detected by ${enemyFaction.name} (Relations -22)!`;
+    if (undercoverAgent && (!succeeded || Math.random() < 0.45)) {
+      undercoverAgent.status = 'captured';
+      undercoverAgent.capturedBy = target.owner;
+      undercoverAgent.ransomCost = 300 + undercoverAgent.skill * 120;
+      outcomeText += ` ${undercoverAgent.name} was CAPTURED by ${enemyFaction.name} (Ransom: ${undercoverAgent.ransomCost} Cr)!`;
+    } else {
+      outcomeText += ` Covert trace detected by ${enemyFaction.name} (Relations -22)!`;
+    }
   }
 
   pushAlert(state, succeeded ? 'success' : 'warning', `Espionage: ${def.name}`, outcomeText, {

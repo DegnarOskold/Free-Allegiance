@@ -395,7 +395,6 @@ function drawBuildingSprite(
       break;
     }
     case 'repair_bay': {
-      // Automated Repair Facility: teal engineering bay + animated robotic arm + green cross beacon
       drawIsoPrism(ctx, cx, cy, tw, th, 10 * zoom, '#3b6e61', '#264b42', '#19332d', 0.82);
       const armSwing = Math.sin(nowSec * 4.5 + b.x) * 5 * zoom;
       ctx.strokeStyle = '#46d9a8';
@@ -405,15 +404,135 @@ function drawBuildingSprite(
       ctx.lineTo(cx - 2 * zoom + armSwing * 0.5, centerY - 23 * zoom);
       ctx.lineTo(cx + 6 * zoom + armSwing, centerY - 16 * zoom);
       ctx.stroke();
-      // Glowing green repair cross emblem
       ctx.fillStyle = '#4ce07a';
       ctx.fillRect(cx - 5 * zoom, centerY - 12 * zoom, 10 * zoom, 3 * zoom);
       ctx.fillRect(cx - 1.5 * zoom, centerY - 15.5 * zoom, 3 * zoom, 10 * zoom);
-      // Welding spark when actively operating
       const spark = 0.5 + 0.5 * Math.sin(nowSec * 16 + b.y);
       ctx.beginPath();
       ctx.arc(cx + 6 * zoom + armSwing, centerY - 16 * zoom, (1.8 + spark * 1.4) * zoom, 0, Math.PI * 2);
       ctx.fillStyle = '#a7f3d0';
+      ctx.fill();
+      break;
+    }
+    case 'antimatter_core': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 13 * zoom, '#583b75', '#3b2552', '#261736', 0.84);
+      const pulse = 0.85 + 0.2 * Math.sin(nowSec * 9);
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 18 * zoom, 11 * zoom * pulse, 0, Math.PI * 2);
+      ctx.fillStyle = '#c084fc';
+      ctx.fill();
+      ctx.strokeStyle = '#f3e8ff';
+      ctx.lineWidth = 2 * zoom;
+      ctx.stroke();
+      break;
+    }
+    case 'security_hq': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 13 * zoom, '#3b577d', '#243954', '#18273b', 0.78);
+      ctx.fillStyle = '#60a5fa';
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 25 * zoom);
+      ctx.lineTo(cx + 7 * zoom, centerY - 20 * zoom);
+      ctx.lineTo(cx + 5 * zoom, centerY - 11 * zoom);
+      ctx.lineTo(cx, centerY - 8 * zoom);
+      ctx.lineTo(cx - 5 * zoom, centerY - 11 * zoom);
+      ctx.lineTo(cx - 7 * zoom, centerY - 20 * zoom);
+      ctx.closePath();
+      ctx.fill();
+      break;
+    }
+    case 'medical_bay': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 8 * zoom, '#7d4c68', '#543245', '#38202e', 0.8);
+      ctx.fillStyle = '#f9a8d4';
+      ctx.fillRect(cx - 6 * zoom, centerY - 15 * zoom, 12 * zoom, 3.5 * zoom);
+      ctx.fillRect(cx - 1.75 * zoom, centerY - 19.25 * zoom, 3.5 * zoom, 12 * zoom);
+      break;
+    }
+    case 'deep_drill': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 12 * zoom, '#8f4f28', '#5e3218', '#40210f', 0.8);
+      const beamPulse = 0.65 + 0.35 * Math.sin(nowSec * 14);
+      ctx.strokeStyle = '#fb923c';
+      ctx.lineWidth = 3 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx - 9 * zoom, centerY - 8 * zoom);
+      ctx.lineTo(cx, centerY - 30 * zoom);
+      ctx.lineTo(cx + 9 * zoom, centerY - 8 * zoom);
+      ctx.stroke();
+      ctx.strokeStyle = `rgba(255, 220, 120, ${beamPulse})`;
+      ctx.lineWidth = 2.6 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 28 * zoom);
+      ctx.lineTo(cx, centerY - 4 * zoom);
+      ctx.stroke();
+      break;
+    }
+    case 'ore_silo': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 15 * zoom, '#8a5d29', '#5e3f1a', '#3d280f', 0.84);
+      // Twin cylindrical storage tanks
+      for (const ox of [-6, 6]) {
+        ctx.fillStyle = '#d97706';
+        ctx.beginPath();
+        ctx.ellipse(cx + ox * zoom, centerY - 17 * zoom, 5 * zoom, 3 * zoom, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#fde68a';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+      break;
+    }
+    case 'flak_battery': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 10 * zoom, '#7d4a2d', '#54301c', '#381f11', 0.78);
+      const rot = Math.sin(nowSec * 2.1 + b.y) * 0.7;
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 13 * zoom, 8.5 * zoom, 0, Math.PI * 2);
+      ctx.fillStyle = '#64748b';
+      ctx.fill();
+      ctx.strokeStyle = '#fb923c';
+      ctx.lineWidth = 2.6 * zoom;
+      for (const off of [-2.4, 2.4]) {
+        ctx.beginPath();
+        ctx.moveTo(cx + off * zoom, centerY - 13 * zoom);
+        ctx.lineTo(
+          cx + off * zoom + Math.cos(rot - 0.8) * 14 * zoom,
+          centerY - 13 * zoom + Math.sin(rot - 0.8) * 10 * zoom
+        );
+        ctx.stroke();
+      }
+      break;
+    }
+    case 'sensor_array': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 9 * zoom, '#2c6875', '#1b454f', '#122f36', 0.74);
+      const sweep = nowSec * 2.4;
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 2.2 * zoom;
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 8 * zoom);
+      ctx.lineTo(cx, centerY - 28 * zoom);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 26 * zoom, 8 * zoom, sweep, sweep + Math.PI * 0.9);
+      ctx.strokeStyle = '#a5f3fc';
+      ctx.lineWidth = 2 * zoom;
+      ctx.stroke();
+      break;
+    }
+    case 'cloak_gen': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 11 * zoom, '#43407d', '#2b2854', '#1b1938', 0.78);
+      const shimmer = 0.5 + 0.5 * Math.sin(nowSec * 7);
+      ctx.strokeStyle = `rgba(129, 140, 248, ${0.45 + shimmer * 0.5})`;
+      ctx.lineWidth = 2 * zoom;
+      ctx.beginPath();
+      ctx.arc(cx, centerY - 18 * zoom, (7 + shimmer * 3) * zoom, 0, Math.PI * 2);
+      ctx.stroke();
+      break;
+    }
+    case 'troop_barracks': {
+      drawIsoPrism(ctx, cx, cy, tw, th, 12 * zoom, '#2f6b55', '#1d4738', '#122e24', 0.84);
+      ctx.fillStyle = '#34d399';
+      ctx.beginPath();
+      ctx.moveTo(cx, centerY - 23 * zoom);
+      ctx.lineTo(cx + 6 * zoom, centerY - 13 * zoom);
+      ctx.lineTo(cx - 6 * zoom, centerY - 13 * zoom);
+      ctx.closePath();
       ctx.fill();
       break;
     }
@@ -447,13 +566,24 @@ function drawBattleShipSprite(
   showHpBar = true,
   thrusterBoost = false
 ): void {
-  const scale = zoom * (shipClass === 'frigate' ? 1.35 : shipClass === 'colony_ship' ? 1.15 : shipClass === 'interceptor' ? 0.98 : 0.78);
+  const scale =
+    zoom *
+    (shipClass === 'cruiser'
+      ? 1.7
+      : shipClass === 'frigate'
+        ? 1.35
+        : shipClass === 'bomber' || shipClass === 'colony_ship' || shipClass === 'freighter'
+          ? 1.15
+          : shipClass === 'assault_pod'
+            ? 1.05
+            : shipClass === 'interceptor'
+              ? 0.98
+              : 0.78);
 
   ctx.save();
   ctx.translate(sx, sy);
   ctx.rotate(screenAngle);
 
-  // Engine thruster glow (idle dim when stationed, bright plume when flying/departing)
   const flicker = 0.75 + 0.25 * Math.sin(nowSec * 36 + sx);
   if (thrusterBoost) {
     ctx.strokeStyle = accent || '#38d6d6';
@@ -479,13 +609,29 @@ function drawBattleShipSprite(
     ctx.globalAlpha = 1;
   }
 
-  // Hull silhouette by class
   ctx.fillStyle = color;
   ctx.strokeStyle = '#090e14';
   ctx.lineWidth = Math.max(1, 1.3 * zoom);
 
-  if (shipClass === 'frigate') {
-    // Heavy broad-winged warship hull
+  if (shipClass === 'cruiser') {
+    // Dreadnought twin-nacelle cruiser
+    ctx.beginPath();
+    ctx.moveTo(15 * scale, 0);
+    ctx.lineTo(7 * scale, -4.5 * scale);
+    ctx.lineTo(2 * scale, -9 * scale);
+    ctx.lineTo(-11 * scale, -9 * scale);
+    ctx.lineTo(-8 * scale, -3 * scale);
+    ctx.lineTo(-11 * scale, 0);
+    ctx.lineTo(-8 * scale, 3 * scale);
+    ctx.lineTo(-11 * scale, 9 * scale);
+    ctx.lineTo(2 * scale, 9 * scale);
+    ctx.lineTo(7 * scale, 4.5 * scale);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fde047';
+    ctx.fillRect(-2 * scale, -2.5 * scale, 8 * scale, 5 * scale);
+  } else if (shipClass === 'frigate') {
     ctx.beginPath();
     ctx.moveTo(13 * scale, 0);
     ctx.lineTo(4 * scale, -5 * scale);
@@ -498,11 +644,25 @@ function drawBattleShipSprite(
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-    // Bridge highlight
     ctx.fillStyle = '#e2f1ff';
     ctx.fillRect(-1 * scale, -2 * scale, 6 * scale, 4 * scale);
+  } else if (shipClass === 'bomber') {
+    // Broad twin-boom strike bomber
+    ctx.beginPath();
+    ctx.moveTo(10 * scale, 0);
+    ctx.lineTo(2 * scale, -9 * scale);
+    ctx.lineTo(-8 * scale, -8 * scale);
+    ctx.lineTo(-5 * scale, 0);
+    ctx.lineTo(-8 * scale, 8 * scale);
+    ctx.lineTo(2 * scale, 9 * scale);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#fb923c';
+    ctx.beginPath();
+    ctx.arc(3 * scale, 0, 2.2 * scale, 0, Math.PI * 2);
+    ctx.fill();
   } else if (shipClass === 'interceptor') {
-    // Sleek delta strike fighter
     ctx.beginPath();
     ctx.moveTo(12 * scale, 0);
     ctx.lineTo(-7 * scale, -7.5 * scale);
@@ -511,19 +671,35 @@ function drawBattleShipSprite(
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-    // Cockpit glint
     ctx.fillStyle = '#ffffff';
     ctx.beginPath();
     ctx.arc(3 * scale, 0, 1.8 * scale, 0, Math.PI * 2);
     ctx.fill();
-  } else if (shipClass === 'colony_ship') {
-    // Boxy heavy transport
+  } else if (shipClass === 'assault_pod') {
+    // Armored hexagonal boarding craft
     ctx.beginPath();
-    ctx.rect(-9 * scale, -5 * scale, 18 * scale, 10 * scale);
+    ctx.moveTo(10 * scale, -3 * scale);
+    ctx.lineTo(10 * scale, 3 * scale);
+    ctx.lineTo(3 * scale, 7 * scale);
+    ctx.lineTo(-8 * scale, 5 * scale);
+    ctx.lineTo(-8 * scale, -5 * scale);
+    ctx.lineTo(3 * scale, -7 * scale);
+    ctx.closePath();
     ctx.fill();
     ctx.stroke();
+    ctx.fillStyle = '#34d399';
+    ctx.fillRect(-3 * scale, -2.5 * scale, 7 * scale, 5 * scale);
+  } else if (shipClass === 'freighter' || shipClass === 'colony_ship') {
+    ctx.beginPath();
+    ctx.rect(-9 * scale, -5.5 * scale, 18 * scale, 11 * scale);
+    ctx.fill();
+    ctx.stroke();
+    if (shipClass === 'freighter') {
+      ctx.fillStyle = '#f0a830';
+      ctx.fillRect(-6 * scale, -3.5 * scale, 5 * scale, 7 * scale);
+      ctx.fillRect(1 * scale, -3.5 * scale, 5 * scale, 7 * scale);
+    }
   } else {
-    // Nimble scout dart
     ctx.beginPath();
     ctx.moveTo(10 * scale, 0);
     ctx.lineTo(-6 * scale, -5 * scale);
@@ -537,8 +713,7 @@ function drawBattleShipSprite(
   ctx.restore();
 
   if (showHpBar) {
-    // Micro HP bar directly above combat ship
-    const bw = (shipClass === 'frigate' ? 28 : 20) * zoom;
+    const bw = (shipClass === 'cruiser' ? 34 : shipClass === 'frigate' ? 28 : 20) * zoom;
     const bh = Math.max(2.5, 3.2 * zoom);
     const clamped = Math.max(0, Math.min(1, hpRatio));
     ctx.fillStyle = 'rgba(7, 11, 16, 0.85)';
@@ -701,10 +876,10 @@ export function renderColonySurface(
             ctx.stroke();
           } else if (check.ok) {
             ctx.strokeStyle =
-              buildMode === 'ore_mine' && tile.terrain === 'vein'
+              (buildMode === 'ore_mine' || buildMode === 'deep_drill') && tile.terrain === 'vein'
                 ? 'rgba(240, 168, 48, 0.85)'
                 : 'rgba(56, 214, 214, 0.28)';
-            ctx.lineWidth = buildMode === 'ore_mine' && tile.terrain === 'vein' ? 2 : 1;
+            ctx.lineWidth = (buildMode === 'ore_mine' || buildMode === 'deep_drill') && tile.terrain === 'vein' ? 2 : 1;
             ctx.stroke();
           }
         }
@@ -794,17 +969,45 @@ export function renderColonySurface(
     ctx.restore();
   }
 
-  // Stationed ships sitting still in high orbit over the asteroid (descend during combat or fly off on dispatch!)
+  // Bio-plague haze indicator if colony is infected
+  if ((asteroid.plagueTimer ?? 0) > 0) {
+    const mid = tileToIsoScreen(
+      (asteroid.gridSize - 1) / 2,
+      (asteroid.gridSize - 1) / 2,
+      asteroid.gridSize,
+      width,
+      height,
+      camera
+    );
+    ctx.save();
+    ctx.beginPath();
+    ctx.ellipse(mid.x, mid.y + th * 0.35, (asteroid.gridSize * tw) / 2.4, (asteroid.gridSize * th) / 2.1, 0, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(163, 230, 53, ${0.06 + 0.04 * Math.sin(nowSec * 4)})`;
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Stationed ships sitting still in high orbit over the asteroid (all 8 classes!)
   if (asteroid.owner) {
     const ownerFaction = state.factions[asteroid.owner];
     const center = (asteroid.gridSize - 1) / 2;
     const orbitR = asteroid.gridSize * 0.58;
     const parkedShips: { cls: ShipClass; x: number; y: number; slotIdx: number }[] = [];
     let slotIdx = 0;
-    for (const cls of ['frigate', 'interceptor', 'colony_ship', 'scout'] as ShipClass[]) {
-      const count = Math.min(10, asteroid.stationedShips[cls] ?? 0);
+    const orbitOrder: ShipClass[] = [
+      'cruiser',
+      'frigate',
+      'bomber',
+      'assault_pod',
+      'interceptor',
+      'freighter',
+      'colony_ship',
+      'scout',
+    ];
+    for (const cls of orbitOrder) {
+      const count = Math.min(8, asteroid.stationedShips[cls] ?? 0);
       for (let k = 0; k < count; k++) {
-        const theta = ((slotIdx * 2.39996) + 0.5) % (Math.PI * 2);
+        const theta = (slotIdx * 2.39996 + 0.5) % (Math.PI * 2);
         parkedShips.push({
           cls,
           x: center + Math.cos(theta) * orbitR,
@@ -817,7 +1020,7 @@ export function renderColonySurface(
     parkedShips.sort((a, b) => a.x + a.y - (b.x + b.y));
     for (const ps of parkedShips) {
       const ground = tileToIsoScreen(ps.x, ps.y, asteroid.gridSize, width, height, camera);
-      const sr = (ps.cls === 'frigate' ? 9 : 5.5) * camera.zoom;
+      const sr = (ps.cls === 'cruiser' ? 12 : ps.cls === 'frigate' ? 9 : 5.5) * camera.zoom;
       ctx.save();
       ctx.fillStyle = 'rgba(0, 0, 0, 0.25)';
       ctx.beginPath();
@@ -825,7 +1028,6 @@ export function renderColonySurface(
       ctx.fill();
       ctx.restore();
 
-      // Stationary in high orbit (z=92) facing tangent to the asteroid with minimal station-keeping hum
       const bob = Math.sin(nowSec * 1.6 + ps.slotIdx * 1.9) * 1.5 * camera.zoom;
       const sx = ground.x;
       const sy = ground.y + th * 0.4 - 92 * camera.zoom + bob;

@@ -1,12 +1,23 @@
 import {
+  AI_FACTION_IDS,
+  emptyMissileBag,
+  emptyOreBag,
+  emptyShipBag,
+  totalMissilesInBag,
+  totalOreInBag,
+  totalShipsInBag,
+} from '../data/catalog';
+import {
   allocId,
   countFactionBuildings,
   getFactionColonies,
+  isPointInPlayerSensors,
 } from './commands';
 import {
   createNewGame,
   placeInitialBuilding,
   recomputeColonyStats,
+  syncAllFactionOreStocks,
 } from './generator';
 import type {
   ActiveDemoSession,
@@ -54,13 +65,13 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     group: 'Foundations',
     title: 'Colony Surface, Time Controls & Ore Veins',
     durationLabel: '~2 min',
-    shortDesc: 'Use Pause (⏸) to plan, place an Auto Ore Mine on a glowing vein (2.15×), Fast-Forward (2×/4×/8×) construction, resume 1×, and add an Ore Refinery.',
+    shortDesc: 'Use Pause (⏸) to plan, place an Auto Ore Mine on a glowing vein (2.15×), Fast-Forward (2×–16×) construction, resume 1×, and add an Ore Refinery.',
     howItWorks: [
-      'Free Allegiance runs at a calm, authentic 1996 pace (2s = 1 game day at 1×) so you can manage a vast empire without overload. Use ⏸ Pause anytime while placing buildings, then 2×/4×/8× to fast-forward construction and 1× to resume normal speed.',
+      'Free Allegiance runs at a calm, authentic 1996 pace (4s = 1 game day at 1×) so you can manage a vast empire without overload. Use ⏸ Pause anytime while placing buildings, then 2×/4×/8×/16× to fast-forward construction and 1× to resume normal speed.',
       'Tap SURFACE VIEW (or COLONY) to inspect your isometric grid. Glowing crystal tiles are exposed mineral veins — placing an Auto Ore Mine on a vein extracts 2.15× faster.',
-      'An Ore Refinery boosts every mine on the asteroid by +45% (up to 2×). Tap ORES on mobile (or scroll the sidebar on desktop) to view reserves.',
+      'An Ore Refinery boosts every mine on the asteroid by +45% (up to 2×). Tap ORES / GOV on mobile (or scroll the sidebar on desktop) to view reserves & tax controls.',
     ],
-    failTip: 'Follow the rhythm: Enter Colony Surface → Pause (⏸) → Place Auto Ore Mine on a glowing vein → Fast-Forward (2×/4×/8×) until finished → Resume 1× → Build & finish an Ore Refinery.',
+    failTip: 'Follow the rhythm: Enter Colony Surface → Pause (⏸) → Place Auto Ore Mine on a glowing vein → Fast-Forward (2×–16×) until finished → Resume 1× → Build & finish an Ore Refinery.',
     defaultTab: 'sector',
   },
   {
@@ -75,7 +86,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
       'Fix Power by building a Solar Collector (+22 MW) or tapping a non-essential structure to toggle POWER OFF (Standby). Keep Food ≥ Population with Hydroponics Bays.',
       'Just like classic Fragile Allegiance, damaged buildings are repaired automatically over time by building a Repair Facility (REP) on the colony!',
     ],
-    failTip: 'Build a Solar Collector for positive MW, a Hydroponics Bay so Food ≥ Population, and a Repair Facility (REP) — then fast-forward until the damaged Habitat reaches 100% HP.',
+    failTip: 'Build a Solar Collector for positive MW, a Hydroponics Bay so Food ≥ Population, and a Repair Facility (REP) — then fast-forward (8×/16×) until the damaged Habitat reaches 100% HP.',
     defaultTab: 'colony',
   },
   {
@@ -86,7 +97,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Send a Scout Probe to map an unknown rock’s minerals, then dispatch a Colony Transport to claim a second colony.',
     howItWorks: [
-      'Unscanned asteroids hide their ore composition. Tap an unscanned rock on the Sector Map and tap SEND SCOUT to launch a Scout Probe (use 4×/8× while ships travel).',
+      'Unscanned asteroids hide their ore composition. Tap an unscanned rock on the Sector Map and tap SEND SCOUT to launch a Scout Probe (use 8×/16× while ships travel).',
       'Once scanned, check its Mineral Veins & Reserves to decide if it is worth claiming.',
       'Tap a neutral asteroid and press COLONIZE to dispatch a Colony Transport. Once established, use NEXT COLONY (or the colony list) to switch between bases.',
     ],
@@ -97,15 +108,15 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     id: 'tetracorp_economy',
     number: 4,
     group: 'Expansion & Economy',
-    title: 'TetraCorp Trade, Sci-Tek & Advisors',
+    title: 'TetraCorp Trade, Sci-Tek & Agents',
     durationLabel: '~2 min',
-    shortDesc: 'License a Sci-Tek Blueprint (anytime!), hire a Sector Advisor, sell surplus ores to the docked Freighter, and build a Trade Relay.',
+    shortDesc: 'License a Sci-Tek Blueprint (anytime!), recruit a Physical Agent, sell surplus ores to the docked Freighter, and build a Trade Relay.',
     howItWorks: [
       'Open the TRADE (TETRACORP) terminal. Sci-Tek Blueprints can be licensed anytime you have credits — no freighter required.',
       'Ore sales require the scheduled TetraCorp Ore Freighter to be docked (every 120 game days, or summon an Express Freighter for 250 Cr).',
-      'Hire Sector Advisors for empire-wide bonuses (watch their daily Cr/d upkeep) and build a TetraCorp Relay on your colony for +8% ore prices and +15% faster freighters.',
+      'Recruit Physical Agents in TRADE to station on colonies for specialized bonuses, and build a TetraCorp Relay on your colony for +8% ore prices and +15% faster freighters.',
     ],
-    failTip: 'Open TRADE to license any Blueprint, hire an Advisor, sell ore while the Freighter is docked, then build a TetraCorp Relay on your colony.',
+    failTip: 'Open TRADE to license any Blueprint, recruit a Physical Agent, sell ore while the Freighter is docked, then build a TetraCorp Relay on your colony.',
     defaultTab: 'sector',
   },
   {
@@ -116,26 +127,26 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Use the FLEET Command hub to build a warship in your Orbital Shipyard (watching its live progress bar) and transfer reinforcements to a frontier colony.',
     howItWorks: [
-      'Open the FLEET tab to inspect stationed ships, live Shipyard/Silo progress bars, and Active Sector Contacts across all your colonies. Stationed ships visibly hold high orbit above your Colony Surface.',
-      'Queue Viper Interceptors (+INT) or heavy Aegis Frigates (+FRG) from any colony with an Orbital Shipyard — warships take real time to construct (use 4× or 8× to speed up!).',
+      'Open the FLEET tab to inspect stationed ships (all 8 classes!), live Shipyard/Silo progress bars, and Sensor Contacts across all your colonies. Stationed ships visibly hold high orbit above your Colony Surface.',
+      'Queue Viper Interceptors (+INT), Heavy Bombers (+BMB), or Aegis Frigates (+FRG) from any colony with an Orbital Shipyard — use 8× or 16× to speed up construction!',
       'Use REINFORCE to open the Fleet Composer, choose exact ship counts, and dispatch them. You can even tap any friendly fleet in transit on the Sector Map (or click REDIRECT in FLEET) to reroute it mid-flight!',
     ],
-    failTip: 'Open FLEET, queue an Interceptor or Frigate at Alpha-Shipyard and let it finish construction, and dispatch REINFORCE to Beta-Frontier.',
+    failTip: 'Open FLEET, queue a warship at Alpha-Shipyard and let it finish construction, and dispatch REINFORCE to Beta-Frontier.',
     defaultTab: 'sector',
   },
   {
     id: 'fleet_assault',
     number: 6,
     group: 'Fleets & Offense',
-    title: 'Live Surface Battles & Colony Capture',
+    title: 'Live Surface Battles & Marine Capture',
     durationLabel: '~2 min',
-    shortDesc: 'Launch a strike wing of Interceptors and Frigates, watch the live orbital battle unfold over the enemy Colony Surface, and capture their asteroid intact.',
+    shortDesc: 'Launch a strike wing of Interceptors, Bombers, Frigates, and Marine Assault Pods, watch the live orbital battle unfold, and capture the enemy asteroid intact.',
     howItWorks: [
       'When your strike wing reaches an enemy colony, a real-time Orbital Battle erupts directly above its Colony Surface! Defending orbital garrisons descend into combat while Point-Defense Lasers fire upward live.',
-      'Once your ships clear defending fighters, lasers, and shields and break the Command Hub defenses, you capture the asteroid intact with its remaining buildings!',
+      'Fortified colonies with a Marine Barracks require surviving Marine Assault Pods to capture intact (otherwise winning the battle razes the colony).',
       'If a battle ever turns against you in a campaign, tap RETREAT to withdraw your surviving attackers back home.',
     ],
-    failTip: 'Tap Brak-Outpost and press RAID FLEET, then tap ⚔ WATCH BATTLE to watch your strike wing capture the colony!',
+    failTip: 'Tap Brak-Outpost and press RAID FLEET (include your Marine Assault Pods!), then tap ⚔ WATCH BATTLE to watch your strike wing capture the colony!',
     defaultTab: 'sector',
   },
   {
@@ -146,9 +157,9 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Strip a shielded enemy colony with an Arc-Pulse EMP warhead, then land a heavy Cluster or Nuclear follow-up strike (or coordinated saturation wave).',
     howItWorks: [
-      'Missiles fly all the way to the target asteroid and plunge down onto its Colony Surface, where Point-Defense Lasers fire upward to intercept them mid-air. Lone HE rockets get shot down easily!',
-      'Strike smart by opening with an Arc-Pulse EMP warhead (stripping shields & blacking out enemy lasers for 45s) or launching a multi-missile saturation wave in the Missile Salvo Composer.',
-      'Use FIRE MISSILE on your Silo/FLEET tab (or MISSILE STRIKE on the target) to pick exact warhead counts and watch the descent live in Colony View!',
+      'Missiles fly all the way to the target asteroid and plunge down onto its Colony Surface, where Point-Defense Lasers & Flak Batteries fire upward to intercept them mid-air. Lone HE rockets get shot down easily!',
+      'Strike smart by opening with an Arc-Pulse EMP warhead (stripping shields & blacking out enemy lasers for 45s) or launching a multi-missile saturation wave in the Modular Missile Salvo Composer.',
+      'Use FIRE MISSILE on your Silo/FLEET tab (or MISSILE STRIKE on the target) to pick booster chassis & exact warhead counts, and watch the descent live in Colony View!',
     ],
     failTip: 'You ran out of missiles before completing the EMP + heavy follow-up combo! Hit Retry and fire EMP first to disable their shields/lasers before launching Cluster or Nuclear.',
     defaultTab: 'sector',
@@ -161,9 +172,9 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'A hostile Brak missile salvo is inbound! Deploy Point-Defense Lasers & an Aegis Shield Generator and watch them shoot down descending warheads above your surface.',
     howItWorks: [
-      'Incoming missiles fly to your asteroid and visibly plunge downward toward surface buildings. Operational Point-Defense Lasers automatically fire upward to shoot them down mid-air!',
+      'Incoming missiles fly to your asteroid and visibly plunge downward toward surface buildings. Operational Point-Defense Lasers & Flak Batteries automatically fire upward to shoot them down mid-air!',
       'An Aegis Shield Generator projects a colony-wide barrier that absorbs any warheads that slip past your Point-Defense Lasers.',
-      'Pause right away (⏸), place a Point-Defense Laser and an Aegis Shield Generator on your Colony Surface, then unpause to watch your lasers intercept the descending salvo live!',
+      'Pause right away (⏸), place a Point-Defense Laser and an Aegis Shield Generator on your Colony Surface, then unpause (use 4×/8× while building) to watch your lasers intercept the salvo live!',
     ],
     failTip: 'Your defenses were not ready in time! Pause immediately at drill start, place both a Point-Defense Laser and an Aegis Shield Generator, then unpause.',
     defaultTab: 'sector',
@@ -176,7 +187,7 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'A Mauna raid is heading for your lightly defended frontier rock! Scramble reinforcements to join the orbital battle and repel the attack.',
     howItWorks: [
-      'When enemy raiders reach your colony, defenders descend from orbit alongside surface Point-Defense Lasers and Aegis Shields (+25% with Cmdr. Halvor).',
+      'When enemy raiders reach your colony, defenders descend from orbit alongside surface Point-Defense Lasers and Aegis Shields.',
       'Frontier-Rock starts under-defended while Main-Yard nearby has a full combat wing ready — and reinforcements even join an active battle live mid-fight!',
       'Transfer reinforcements from Main-Yard to Frontier-Rock using REINFORCE, then tap ⚔ WATCH BATTLE to watch your wing repel the Mauna raiders!',
     ],
@@ -191,9 +202,9 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     durationLabel: '~2 min',
     shortDesc: 'Handle an incoming hail, dispatch a Trade Pact envoy after reviewing Council Factors, and execute Recon + Sabotage on a rival.',
     howItWorks: [
-      'Open DIPLO to read Subspace Comms Inbox messages and inspect all 4 alien powers. Every diplomatic proposal opens a Confirmation screen showing real Council Decision Factors.',
-      'Dispatched envoys take time to deliberate before replying in your Inbox (use 4×/8× speed if you want a quick answer).',
-      'A Subspace Intel Array unlocks offensive Covert Ops: run Deep Telemetry Tap (Recon) to inspect an enemy’s surface, then run Grid Overload to black out their shields & power!',
+      'Open DIPLO to read Subspace Comms Inbox messages and inspect all 6 alien powers (plus their active AI-vs-AI wars and pacts!). Every proposal shows Council Decision Factors.',
+      'Dispatched envoys take time to deliberate before replying in your Inbox (use 8×/16× speed if you want a quick answer).',
+      'A Subspace Intel Array (or an undercover Covert Agent) unlocks offensive Covert Ops: run Deep Telemetry Tap (Recon) to inspect an enemy’s surface, then run Grid Overload to black out their shields & power!',
     ],
     failTip: 'Open DIPLO, acknowledge/accept the Rigellian inbox hail, propose a Trade Pact & wait for their reply, then execute Deep Telemetry Tap and Grid Overload on the Vexari outpost.',
     defaultTab: 'sector',
@@ -213,6 +224,51 @@ export const DEMO_CATALOG: DemoDefinition[] = [
     failTip: 'Build a Mass-Driver Engine on Rammer-Rock (ensure positive MW!), wait for construction to finish, then tap AIM THRUSTER on the Sector Map and tap right past the Brak outpost to ram it!',
     defaultTab: 'colony',
   },
+  {
+    id: 'ore_logistics',
+    number: 12,
+    group: 'Expansion & Economy',
+    title: 'Ore Vaults & Cargo Shuttles',
+    durationLabel: '~2 min',
+    shortDesc: 'Expand a colony’s Ore Storage Silo, configure automated EXPORTER → DEPOT shuttle roles, and haul local minerals between asteroids with Cargo Freighters.',
+    howItWorks: [
+      'Every colony stores mined minerals in its own local Ore Vault (140u base + 240u per Ore Storage Silo). Local construction spends ores stored on that specific asteroid!',
+      'Set mining colonies to EXPORTER and industrial hubs to DEPOT (in Colony sidebar or mobile ORES / GOV): stationed Cargo Freighters automatically haul surplus ore and fly empty return legs.',
+      'You can also tap SEND CARGO on any colony (or in FLEET) to manually load an exact ore manifest onto a Cargo Freighter right away!',
+    ],
+    failTip: 'Build an Ore Storage Silo (SILO) on Depot-Hub, ensure Miner-Alpha is set to EXPORTER and Depot-Hub to DEPOT, and dispatch (or let auto-shuttles deliver) ore to Depot-Hub!',
+    defaultTab: 'sector',
+  },
+  {
+    id: 'sensors_stealth',
+    number: 13,
+    group: 'Defense',
+    title: 'Sensor Fog, Stealth & Modular Missiles',
+    durationLabel: '~2 min',
+    shortDesc: 'Expand radar coverage with a Deep-Space Sensor Array to unmask an approaching cloaked Krellian raid, then launch a Heavy Long-Range or Stealth modular missile!',
+    howItWorks: [
+      'Enemy fleets and missiles outside your cyan Sensor Coverage Rings are hidden by sensor fog-of-war. Cloaked ships cut your radar radius by 65%!',
+      'Build a Deep-Space Sensor Array (SENS) on Watchtower-Prime to expand your radar sweep and unmask the cloaked Krellian contact.',
+      'Open the Modular Missile Salvo Composer (FIRE MISSILE) and pick the Heavy Long-Range (H-LR) or Stealth (STL) booster chassis to strike the distant Krellian outpost!',
+    ],
+    failTip: 'Build a Deep-Space Sensor Array (SENS) on Watchtower-Prime so your cyan radar ring spots the cloaked enemy, then fire a Heavy Long-Range (H-LR) or Stealth (STL) missile at Krell-Bastion!',
+    defaultTab: 'colony',
+  },
+  {
+    id: 'agents_trade',
+    number: 14,
+    group: 'Politics & Special',
+    title: 'Physical Agents & Direct Alien Trade',
+    durationLabel: '~2 min',
+    shortDesc: 'Recruit a Physical Agent in TRADE, transfer or infiltrate them onto another colony by courier, and barter ores directly with the friendly Zephyri Enclave.',
+    howItWorks: [
+      'Physical Agents live on specific asteroids: station Engineers, Geologists, or Tacticians on your colonies for local bonuses, or infiltrate Covert Agents (SPY) undercover onto alien outposts!',
+      'Open TRADE to recruit an agent from the pool, then use the dropdown on their Active Agent card to transfer them to another rock.',
+      'Open DIPLO and tap TRADE ORES / TECH on the friendly Zephyri Enclave card to barter minerals directly — aliens pay +25% for their preferred ore!',
+    ],
+    failTip: 'In TRADE, recruit a Physical Agent and use their reassignment dropdown to transfer/infiltrate them to another colony, then open DIPLO → TRADE ORES / TECH on Zephyri Enclave and complete any ore trade.',
+    defaultTab: 'sector',
+  },
 ];
 
 export function getDemoDef(demoId: DemoId): DemoDefinition {
@@ -228,6 +284,7 @@ export function getNextDemoId(demoId: DemoId): DemoId | null {
 function makeBaseDemoState(seed: number, sectorName: string): GameState {
   const state = createNewGame({ difficulty: 'cadet', sectorSize: 'compact', seed });
   state.isDemoMode = true;
+  state.enforceSensorFogInDemo = false;
   state.sectorName = sectorName;
   state.sectorWidth = 980;
   state.sectorHeight = 680;
@@ -241,6 +298,8 @@ function makeBaseDemoState(seed: number, sectorName: string): GameState {
   state.fleets = [];
   state.battles = [];
   state.effects = [];
+  state.activeHazard = null;
+  state.nextHazardTimer = 99999;
   state.alerts = [
     {
       id: allocId(state, 'alr'),
@@ -294,8 +353,22 @@ function createCleanPlayerColony(
   }
   ast.population = 45;
   ast.morale = 80;
-  ast.missiles = { standard: 0, emp: 0, cluster: 0, nuclear: 0 };
-  ast.stationedShips = { scout: 0, colony_ship: 0, interceptor: 0, frigate: 0 };
+  ast.taxRate = 8;
+  ast.crimeLevel = 0;
+  ast.plagueTimer = 0;
+  ast.logisticsRole = 'balanced';
+  ast.oreStock = {
+    ferrite: 55,
+    silicate: 45,
+    titanium: 35,
+    beryl: 22,
+    helium3: 24,
+    tantalum: 16,
+    uranium: 14,
+    xenoCrystal: 10,
+  };
+  ast.missiles = emptyMissileBag();
+  ast.stationedShips = emptyShipBag();
   ast.shipQueue = [];
   ast.missileQueue = [];
   ast.thrusterTarget = null;
@@ -317,14 +390,6 @@ export function createDemoScenario(demoId: DemoId): {
   const state = makeBaseDemoState(50000 + def.number * 137, `SIM-${def.number}: ${def.title.toUpperCase()}`);
   const fPlayer = state.factions.player;
   fPlayer.credits = 2600;
-  fPlayer.oreStock = {
-    ferrite: 60,
-    silicate: 50,
-    titanium: 45,
-    helium3: 30,
-    uranium: 18,
-    xenoCrystal: 10,
-  };
 
   // Pick a clean small set of asteroids from the generated pool
   const home = state.asteroids.find((a) => a.owner === 'player')!;
@@ -333,6 +398,8 @@ export function createDemoScenario(demoId: DemoId): {
   const maunaHome = state.asteroids.find((a) => a.owner === 'mauna')!;
   const rigHome = state.asteroids.find((a) => a.owner === 'rigellian')!;
   const vexHome = state.asteroids.find((a) => a.owner === 'vexari')!;
+  const krellHome = state.asteroids.find((a) => a.owner === 'krellian') ?? brakHome;
+  const zephHome = state.asteroids.find((a) => a.owner === 'zephyri') ?? rigHome;
 
   let activeAsteroids: Asteroid[] = [home];
   const session: ActiveDemoSession = {
@@ -359,8 +426,6 @@ export function createDemoScenario(demoId: DemoId): {
 
     case 'colony_crisis': {
       createCleanPlayerColony(state, home, 'Ceres-Outpost', 490, 340);
-      // Remove hydro farm and one solar array, add consumers to induce Brownout (37/40 MW) + Food Shortage (45/72)
-      // Building 1 Solar (+22 MW -> 59) + 1 Hydro (-6 -> 46) + 1 Repair Facility (-10 -> 56) cleanly restores full positive power!
       home.buildings = home.buildings.filter((b) => b.type !== 'hydro_farm');
       for (const t of home.tiles) {
         if (t.buildingId && !home.buildings.some((b) => b.id === t.buildingId)) t.buildingId = null;
@@ -372,12 +437,12 @@ export function createDemoScenario(demoId: DemoId): {
         home.buildings = home.buildings.filter((b) => b.id !== extraSol.id);
       }
       placeInitialBuilding(home, 'ore_mine', allocId(state, 'bld'));
-      placeInitialBuilding(home, 'ore_mine', allocId(state, 'bld'));
+      placeInitialBuilding(home, 'ore_silo', allocId(state, 'bld'));
       placeInitialBuilding(home, 'defense_laser', allocId(state, 'bld'));
       const hab = home.buildings.find((b) => b.type === 'habitat_dome');
       if (hab) hab.hp = Math.round(hab.maxHp * 0.45);
       home.population = 72;
-      recomputeColonyStats(home); // 37/40 MW brownout & 45/72 food shortage
+      recomputeColonyStats(home); // 37/38 MW brownout & 45/72 food shortage
       activeAsteroids = [home];
       break;
     }
@@ -386,7 +451,7 @@ export function createDemoScenario(demoId: DemoId): {
       createCleanPlayerColony(state, home, 'Helios-Base', 320, 340);
       placeInitialBuilding(home, 'shipyard', allocId(state, 'bld'));
       recomputeColonyStats(home);
-      home.stationedShips = { scout: 2, colony_ship: 1, interceptor: 1, frigate: 0 };
+      home.stationedShips = { ...emptyShipBag(), scout: 2, colony_ship: 1, interceptor: 1 };
 
       const target = neutralPool[0];
       target.name = 'Psyche-Rich';
@@ -409,10 +474,9 @@ export function createDemoScenario(demoId: DemoId): {
       createCleanPlayerColony(state, home, 'Tetra-Hub', 490, 340);
       fPlayer.blueprints = ['trade_beacon'];
       fPlayer.credits = 2400;
-      fPlayer.oreStock = { ferrite: 55, silicate: 45, titanium: 35, helium3: 25, uranium: 15, xenoCrystal: 12 };
       state.market.convoyTimer = 0;
-      state.market.convoyDockedTimer = 180; // Docked right away for smooth demo flow!
-      state.market.convoyDockedDuration = 180;
+      state.market.convoyDockedTimer = 240;
+      state.market.convoyDockedDuration = 240;
       activeAsteroids = [home];
       break;
     }
@@ -422,13 +486,13 @@ export function createDemoScenario(demoId: DemoId): {
       placeInitialBuilding(home, 'shipyard', allocId(state, 'bld'));
       placeInitialBuilding(home, 'solar_array', allocId(state, 'bld'));
       recomputeColonyStats(home);
-      home.stationedShips = { scout: 1, colony_ship: 0, interceptor: 3, frigate: 1 };
+      home.stationedShips = { ...emptyShipBag(), scout: 1, interceptor: 3, frigate: 1 };
 
       const beta = neutralPool[0];
       createCleanPlayerColony(state, beta, 'Beta-Frontier', 620, 340);
-      beta.stationedShips = { scout: 0, colony_ship: 0, interceptor: 0, frigate: 0 };
+      beta.stationedShips = emptyShipBag();
 
-      fPlayer.blueprints = ['frigate_hull'];
+      fPlayer.blueprints = ['frigate_hull', 'bomber_hull'];
       activeAsteroids = [home, beta];
       session.secondaryAsteroidId = beta.id;
       session.targetAsteroidId = beta.id;
@@ -441,7 +505,14 @@ export function createDemoScenario(demoId: DemoId): {
       placeInitialBuilding(home, 'shipyard', allocId(state, 'bld'));
       placeInitialBuilding(home, 'solar_array', allocId(state, 'bld'));
       recomputeColonyStats(home);
-      home.stationedShips = { scout: 1, colony_ship: 0, interceptor: 4, frigate: 2 };
+      home.stationedShips = {
+        ...emptyShipBag(),
+        scout: 1,
+        interceptor: 4,
+        bomber: 1,
+        frigate: 2,
+        assault_pod: 2,
+      };
 
       brakHome.name = 'Brak-Outpost';
       brakHome.x = 610;
@@ -450,11 +521,13 @@ export function createDemoScenario(demoId: DemoId): {
       brakHome.intelTimer = 99999;
       brakHome.shieldCurrent = 0;
       brakHome.shieldMax = 0;
-      brakHome.buildings = brakHome.buildings.filter((b) => b.type === 'command_hub' || b.type === 'solar_array' || b.type === 'defense_laser').slice(0, 3);
-      brakHome.stationedShips = { scout: 0, colony_ship: 0, interceptor: 1, frigate: 0 };
+      brakHome.buildings = brakHome.buildings
+        .filter((b) => b.type === 'command_hub' || b.type === 'solar_array' || b.type === 'defense_laser')
+        .slice(0, 3);
+      brakHome.stationedShips = { ...emptyShipBag(), interceptor: 1 };
       recomputeColonyStats(brakHome);
 
-      fPlayer.blueprints = ['frigate_hull'];
+      fPlayer.blueprints = ['frigate_hull', 'bomber_hull'];
       activeAsteroids = [home, brakHome];
       session.targetAsteroidId = brakHome.id;
       break;
@@ -465,7 +538,7 @@ export function createDemoScenario(demoId: DemoId): {
       placeInitialBuilding(home, 'missile_silo', allocId(state, 'bld'));
       placeInitialBuilding(home, 'solar_array', allocId(state, 'bld'));
       recomputeColonyStats(home);
-      home.missiles = { standard: 1, emp: 2, cluster: 2, nuclear: 1 };
+      home.missiles = { ...emptyMissileBag(), standard: 1, emp: 2, cluster: 2, nuclear: 1 };
       fPlayer.blueprints = ['emp_warhead', 'cluster_warhead', 'nuclear_warhead'];
 
       maunaHome.name = 'Mauna-Citadel';
@@ -501,7 +574,7 @@ export function createDemoScenario(demoId: DemoId): {
       activeAsteroids = [home, brakHome];
       session.targetAsteroidId = brakHome.id;
 
-      // Stage 3 inbound enemy missiles with ~60–81s flight time at 1x so player can finish Laser (28s) + Shield (46s)!
+      // Stage 3 inbound enemy missiles (~112–150s at 1x) so player can finish Laser (56s) + Shield (92s)!
       const offsets = [0, 75, 150];
       for (const off of offsets) {
         const mx = brakHome.x + off;
@@ -509,11 +582,12 @@ export function createDemoScenario(demoId: DemoId): {
         const dx = home.x - mx;
         const dy = home.y - my;
         const dist = Math.hypot(dx, dy);
-        const speed = 7.5;
+        const speed = 3.8;
         state.missiles.push({
           id: allocId(state, 'msl'),
           owner: 'brak',
           warhead: 'standard',
+          chassis: 'standard',
           fromAsteroidId: brakHome.id,
           targetAsteroidId: home.id,
           x: mx,
@@ -532,30 +606,30 @@ export function createDemoScenario(demoId: DemoId): {
       placeInitialBuilding(home, 'shipyard', allocId(state, 'bld'));
       placeInitialBuilding(home, 'solar_array', allocId(state, 'bld'));
       recomputeColonyStats(home);
-      home.stationedShips = { scout: 0, colony_ship: 0, interceptor: 4, frigate: 1 };
+      home.stationedShips = { ...emptyShipBag(), interceptor: 4, frigate: 1 };
 
       const frontier = neutralPool[0];
       createCleanPlayerColony(state, frontier, 'Frontier-Rock', 500, 340);
       placeInitialBuilding(frontier, 'defense_laser', allocId(state, 'bld'));
       recomputeColonyStats(frontier);
-      frontier.stationedShips = { scout: 0, colony_ship: 0, interceptor: 0, frigate: 0 };
+      frontier.stationedShips = emptyShipBag();
 
       maunaHome.name = 'Mauna-Hive';
       maunaHome.x = 890;
       maunaHome.y = 200;
       maunaHome.scannedByPlayer = true;
 
-      // Stage an inbound Mauna raid fleet heading for Frontier-Rock (~41s flight time at 1x while Main-Yard reinforcements take ~14.7s!)
+      // Stage an inbound Mauna raid fleet (~75s flight at 1x while Main-Yard reinforcements take ~25s!)
       state.fleets.push({
         id: allocId(state, 'flt'),
         owner: 'mauna',
         fromAsteroidId: maunaHome.id,
         targetAsteroidId: frontier.id,
         mission: 'attack',
-        ships: { scout: 0, colony_ship: 0, interceptor: 4, frigate: 0 },
+        ships: { ...emptyShipBag(), interceptor: 4 },
         x: maunaHome.x,
         y: maunaHome.y,
-        speed: 10,
+        speed: 5.5,
         hp: 260,
         maxHp: 260,
       });
@@ -622,13 +696,97 @@ export function createDemoScenario(demoId: DemoId): {
       session.targetAsteroidId = brakHome.id;
       break;
     }
+
+    case 'ore_logistics': {
+      createCleanPlayerColony(state, home, 'Depot-Hub', 310, 340);
+      home.logisticsRole = 'balanced';
+      home.oreStock = { ...emptyOreBag(), ferrite: 24, silicate: 20, titanium: 14 };
+      recomputeColonyStats(home);
+
+      const miner = neutralPool[0];
+      createCleanPlayerColony(state, miner, 'Miner-Alpha', 650, 340);
+      placeInitialBuilding(miner, 'ore_mine', allocId(state, 'bld'));
+      miner.logisticsRole = 'balanced';
+      miner.oreStock = { ...emptyOreBag(), ferrite: 55, silicate: 35, titanium: 30, beryl: 18 };
+      miner.stationedShips = { ...emptyShipBag(), freighter: 2 };
+      recomputeColonyStats(miner);
+
+      fPlayer.blueprints = [];
+      activeAsteroids = [home, miner];
+      session.secondaryAsteroidId = miner.id;
+      session.targetAsteroidId = miner.id;
+      session.initialCounts.depotOre = Math.floor(totalOreInBag(home.oreStock));
+      break;
+    }
+
+    case 'sensors_stealth': {
+      state.enforceSensorFogInDemo = true;
+      state.settings.showSensorRings = true;
+      createCleanPlayerColony(state, home, 'Watchtower-Prime', 230, 340);
+      placeInitialBuilding(home, 'missile_silo', allocId(state, 'bld'));
+      placeInitialBuilding(home, 'fusion_reactor', allocId(state, 'bld'));
+      recomputeColonyStats(home);
+      home.missiles = { ...emptyMissileBag(), standard: 2, seismic: 2, bio_plague: 1 };
+      fPlayer.blueprints = ['sensor_array', 'heavy_chassis', 'stealth_chassis', 'seismic_warhead'];
+
+      krellHome.name = 'Krell-Bastion';
+      krellHome.x = 840;
+      krellHome.y = 340;
+      krellHome.scannedByPlayer = true;
+      krellHome.intelTimer = 99999;
+
+      // Stage a cloaked Krellian recon/raid patrol at distance ~215u from Watchtower-Prime
+      // Base Hub sensor (270u) × 0.35 stealth = 94.5u (hidden!), Sensor Array (630u) × 0.35 = 220.5u (DETECTED!)
+      state.fleets.push({
+        id: allocId(state, 'flt'),
+        owner: krellHome.owner ?? 'krellian',
+        fromAsteroidId: krellHome.id,
+        targetAsteroidId: home.id,
+        mission: 'scout',
+        ships: { ...emptyShipBag(), scout: 1, interceptor: 1 },
+        cloaked: true,
+        x: 420,
+        y: 280,
+        speed: 0.4, // Slow loiter so player sees it unmask as soon as Sensor Array completes!
+        hp: 100,
+        maxHp: 100,
+      });
+
+      activeAsteroids = [home, krellHome];
+      session.targetAsteroidId = krellHome.id;
+      break;
+    }
+
+    case 'agents_trade': {
+      createCleanPlayerColony(state, home, 'Consulate-Prime', 290, 340);
+      const outpost = neutralPool[0];
+      createCleanPlayerColony(state, outpost, 'Outpost-Beta', 540, 480);
+
+      zephHome.name = 'Zephyri-Spire';
+      zephHome.x = 670;
+      zephHome.y = 220;
+      zephHome.scannedByPlayer = true;
+      const zf = state.factions[zephHome.owner ?? 'zephyri'];
+      zf.relationToPlayer = 42;
+      zf.treatyWithPlayer = 'trade';
+      zf.credits = 2400;
+      zephHome.oreStock = { ...emptyOreBag(), ferrite: 40, silicate: 30, beryl: 30, tantalum: 20, xenoCrystal: 18 };
+      if (!zf.blueprints.includes('deep_drill')) zf.blueprints.push('deep_drill');
+
+      activeAsteroids = [home, outpost, zephHome];
+      session.secondaryAsteroidId = outpost.id;
+      session.targetAsteroidId = zephHome.id;
+      session.initialCounts.sales = state.market.totalSales;
+      break;
+    }
   }
 
   state.asteroids = activeAsteroids;
   // Mark non-present AI factions as inactive in this micro-scenario
-  for (const fid of ['rigellian', 'mauna', 'brak', 'vexari'] as const) {
+  for (const fid of AI_FACTION_IDS) {
     state.factions[fid].alive = activeAsteroids.some((a) => a.owner === fid);
   }
+  syncAllFactionOreStocks(state);
 
   return { state, session };
 }
@@ -716,7 +874,7 @@ export function evaluateDemoSession(
               : 'Build Auto Ore Mine on a glowing vein',
           done: mineFinished,
         },
-        { id: 'fast_forward', label: 'Fast-forward (2×, 4×, or 8×) while the Mine builds', done: fastForwardedMine },
+        { id: 'fast_forward', label: 'Fast-forward (2×, 4×, 8×, or 16×) while the Mine builds', done: fastForwardedMine },
         { id: 'resume_normal', label: 'Resume normal speed (1×) after Mine is built', done: resumedNormalAfterMine },
         {
           id: 'refinery',
@@ -743,7 +901,7 @@ export function evaluateDemoSession(
         locateTab = 'colony';
       } else if (!fastForwardedMine || (!mineFinished && state.speed === 0)) {
         highlightSelector =
-          '[data-action="set-speed"][data-speed="2"], [data-action="set-speed"][data-speed="4"], [data-action="set-speed"][data-speed="8"]';
+          '[data-action="set-speed"][data-speed="2"], [data-action="set-speed"][data-speed="4"], [data-action="set-speed"][data-speed="8"], [data-action="set-speed"][data-speed="16"]';
         locateTab = 'colony';
       } else if (!mineFinished) {
         locateTab = 'colony';
@@ -841,14 +999,16 @@ export function evaluateDemoSession(
 
     case 'tetracorp_economy': {
       const licensed = state.factions.player.blueprints.length >= 2; // started with trade_beacon
-      const hiredAdvisor = state.market.hiredAdvisors.length >= 1;
+      const hiredAdvisor =
+        state.market.hiredAdvisors.length >= 1 ||
+        (state.agents ?? []).some((a) => a.status !== 'available');
       const soldOre = state.market.totalSales > 0;
       const builtRelay = countFactionBuildings(state, 'player', 'trade_beacon') > 0;
       const relayPct = builtRelay ? null : buildingPct(primary, (b) => b.type === 'trade_beacon');
 
       tasks = [
         { id: 'bp', label: 'License any Sci-Tek Blueprint in TRADE', done: licensed },
-        { id: 'adv', label: 'Hire a Sector Advisor in TRADE', done: hiredAdvisor },
+        { id: 'adv', label: 'Recruit a Physical Agent in TRADE', done: hiredAdvisor },
         { id: 'sell', label: 'Sell ore to the docked Freighter', done: soldOre },
         {
           id: 'relay',
@@ -879,23 +1039,19 @@ export function evaluateDemoSession(
       const reinforced = Boolean(
         session.flags.dispatchedReinforce ||
           state.fleets.some((f) => f.owner === 'player' && f.mission === 'reinforce') ||
-          (secondary &&
-            secondary.stationedShips.interceptor + secondary.stationedShips.frigate + secondary.stationedShips.scout > 0)
+          (secondary && totalShipsInBag(secondary.stationedShips) > 0)
       );
       if (reinforced) session.flags.dispatchedReinforce = true;
 
-      const arrived = Boolean(
-        secondary &&
-          secondary.stationedShips.interceptor + secondary.stationedShips.frigate + secondary.stationedShips.scout > 0
-      );
+      const arrived = Boolean(secondary && totalShipsInBag(secondary.stationedShips) > 0);
 
       tasks = [
         {
           id: 'queue',
           label:
             shipPct !== null
-              ? `Build a warship (+INT or +FRG — building ${shipPct}%)`
-              : 'Build a warship (+INT or +FRG) in FLEET',
+              ? `Build a warship (+INT/+BMB/+FRG — building ${shipPct}%)`
+              : 'Build a warship (+INT/+BMB/+FRG) in FLEET',
           done: shipBuilt,
         },
         { id: 'reinforce', label: `Dispatch REINFORCE fleet to ${secondary?.name ?? 'Beta'}`, done: reinforced },
@@ -951,14 +1107,13 @@ export function evaluateDemoSession(
         locateTab = 'colony';
       }
 
-      // Fail check: lost player home colony OR zero combat ships (stationed, in flight, or in battle!) & no credits to build more
       const playerCols = getFactionColonies(state, 'player');
       const battlePlayerShips = (state.battles ?? []).reduce(
         (acc, b) => acc + b.ships.filter((s) => s.owner === 'player' && s.hp > 0).length,
         0
       );
       const combatShips =
-        playerCols.reduce((a, c) => a + c.stationedShips.interceptor + c.stationedShips.frigate + c.shipQueue.length, 0) +
+        playerCols.reduce((a, c) => a + totalShipsInBag(c.stationedShips) + c.shipQueue.length, 0) +
         state.fleets.filter((f) => f.owner === 'player' && (f.mission === 'attack' || f.mission === 'reinforce')).length +
         battlePlayerShips;
       if (playerCols.length === 0) {
@@ -995,10 +1150,7 @@ export function evaluateDemoSession(
       locateAsteroidId = target?.id ?? null;
       highlightSelector = '[data-action="start-missile-target"], [data-action="quick-missile-menu"]';
 
-      // Fail check: ran out of all missiles in stock, queue, space flight, and surface descent before completing
-      const stockTotal = primary
-        ? primary.missiles.standard + primary.missiles.emp + primary.missiles.cluster + primary.missiles.nuclear + primary.missileQueue.length
-        : 0;
+      const stockTotal = primary ? totalMissilesInBag(primary.missiles) + primary.missileQueue.length : 0;
       const inFlight =
         state.missiles.filter((m) => m.owner === 'player').length +
         (state.surfaceMissiles ?? []).filter((m) => m.owner === 'player').length;
@@ -1073,7 +1225,7 @@ export function evaluateDemoSession(
       const reinforced = Boolean(
         session.flags.dispatchedReinforce ||
           state.fleets.some((f) => f.owner === 'player' && f.mission === 'reinforce') ||
-          (secondary && secondary.stationedShips.interceptor + secondary.stationedShips.frigate > 0) ||
+          (secondary && totalShipsInBag(secondary.stationedShips) > 0) ||
           playerDefendingInBattle
       );
       if (reinforced) session.flags.dispatchedReinforce = true;
@@ -1181,6 +1333,162 @@ export function evaluateDemoSession(
 
       if (!primary || primary.owner !== 'player') {
         failReason = 'Rammer-Rock was destroyed before completing the kinetic strike.';
+      }
+      break;
+    }
+
+    case 'ore_logistics': {
+      const builtSilo = Boolean(
+        primary?.buildings.some((b) => b.type === 'ore_silo' && b.buildProgress >= 1)
+      );
+      const siloPct = builtSilo ? null : buildingPct(primary, (b) => b.type === 'ore_silo');
+      const rolesConfigured = Boolean(
+        session.flags.rolesConfigured ||
+          (primary?.logisticsRole === 'depot' && secondary?.logisticsRole === 'exporter') ||
+          state.fleets.some((f) => f.owner === 'player' && f.mission === 'cargo')
+      );
+      if (rolesConfigured) session.flags.rolesConfigured = true;
+
+      const startOre = session.initialCounts.depotOre ?? 58;
+      const delivered = Boolean(
+        session.flags.cargoDelivered ||
+          (primary && Math.floor(totalOreInBag(primary.oreStock)) >= startOre + 15)
+      );
+      if (delivered) session.flags.cargoDelivered = true;
+
+      tasks = [
+        {
+          id: 'silo',
+          label:
+            siloPct !== null
+              ? `Build Ore Storage Silo (SILO) on Depot-Hub (${siloPct}%)`
+              : 'Build Ore Storage Silo (SILO) on Depot-Hub',
+          done: builtSilo,
+        },
+        {
+          id: 'roles',
+          label: 'Set Depot-Hub → DEPOT & Miner-Alpha → EXPORTER (or SEND CARGO)',
+          done: rolesConfigured,
+        },
+        {
+          id: 'deliver',
+          label: 'Deliver +15u of ore to Depot-Hub via Cargo Freighter',
+          done: delivered,
+        },
+      ];
+
+      if (!builtSilo) {
+        locateTab = 'colony';
+        locateAsteroidId = primary?.id ?? null;
+        if (siloPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="ore_silo"], [data-action="enter-colony"]';
+        }
+      } else if (!rolesConfigured) {
+        locateTab = 'fleets';
+        highlightSelector = '[data-action="open-cargo-composer"], [data-action="set-logistics-role"]';
+      } else {
+        locateTab = 'sector';
+        highlightAsteroidId = primary?.id ?? null;
+        locateAsteroidId = primary?.id ?? null;
+      }
+      break;
+    }
+
+    case 'sensors_stealth': {
+      const builtSensor = Boolean(
+        primary?.buildings.some((b) => b.type === 'sensor_array' && b.buildProgress >= 1)
+      );
+      const sensorPct = builtSensor ? null : buildingPct(primary, (b) => b.type === 'sensor_array');
+
+      const enemyScout = state.fleets.find((f) => f.owner !== 'player');
+      const detectedCloak = Boolean(
+        session.flags.detectedCloak ||
+          (builtSensor &&
+            (!enemyScout || isPointInPlayerSensors(state, enemyScout.x, enemyScout.y, enemyScout.cloaked)))
+      );
+      if (detectedCloak) session.flags.detectedCloak = true;
+
+      const firedModular = Boolean(
+        session.flags.firedModular ||
+          state.missiles.some(
+            (m) => m.owner === 'player' && (m.chassis === 'long_range' || m.chassis === 'stealth')
+          ) ||
+          (state.surfaceMissiles ?? []).some((m) => m.owner === 'player') ||
+          (primary && totalMissilesInBag(primary.missiles) < 5)
+      );
+      if (firedModular) session.flags.firedModular = true;
+
+      tasks = [
+        {
+          id: 'sensor',
+          label:
+            sensorPct !== null
+              ? `Build Deep-Space Sensor Array (SENS — building ${sensorPct}%)`
+              : 'Build Deep-Space Sensor Array (SENS) on Watchtower-Prime',
+          done: builtSensor,
+        },
+        {
+          id: 'detect',
+          label: 'Unmask the cloaked Krellian contact inside your Sensor Ring',
+          done: detectedCloak,
+        },
+        {
+          id: 'modular',
+          label: 'Fire a Heavy Long-Range (H-LR) or Stealth (STL) missile at Krell-Bastion',
+          done: firedModular,
+        },
+      ];
+
+      if (!builtSensor) {
+        locateTab = 'colony';
+        locateAsteroidId = primary?.id ?? null;
+        if (sensorPct === null) {
+          highlightSelector = '[data-action="select-build"][data-type="sensor_array"]';
+        }
+      } else if (!firedModular) {
+        locateTab = 'sector';
+        highlightAsteroidId = target?.id ?? null;
+        locateAsteroidId = target?.id ?? null;
+        highlightSelector = '[data-action="quick-missile-menu"], [data-action="start-missile-target"]';
+      }
+      break;
+    }
+
+    case 'agents_trade': {
+      const recruited = (state.agents ?? []).some((a) => a.status !== 'available');
+      const reassigned = Boolean(
+        session.flags.agentMoved ||
+          (state.agents ?? []).some(
+            (a) =>
+              a.status === 'in_transit' ||
+              a.status === 'undercover' ||
+              (a.status === 'stationed' && a.asteroidId !== null && a.asteroidId !== primary?.id)
+          )
+      );
+      if (reassigned) session.flags.agentMoved = true;
+
+      const startSales = session.initialCounts.sales ?? 0;
+      const zeph = state.factions.zephyri;
+      const tradedWithAlien = Boolean(
+        session.flags.alienTraded ||
+          state.market.totalSales > startSales ||
+          (zeph && zeph.credits !== 2400) ||
+          state.factions.player.blueprints.includes('deep_drill')
+      );
+      if (tradedWithAlien) session.flags.alienTraded = true;
+
+      tasks = [
+        { id: 'recruit', label: 'Recruit any Physical Agent in TRADE', done: recruited },
+        { id: 'assign', label: 'Transfer or Infiltrate an Agent to another colony', done: reassigned },
+        { id: 'trade', label: 'Trade Ores or Tech with Zephyri Enclave in DIPLO', done: tradedWithAlien },
+      ];
+
+      if (!recruited || !reassigned) {
+        locateTab = 'tetracorp';
+        highlightSelector = '[data-tab="tetracorp"], [data-action="hire-agent"]';
+      } else if (!tradedWithAlien) {
+        locateTab = 'diplomacy';
+        highlightSelector = '[data-tab="diplomacy"], [data-action="open-alien-trade"]';
       }
       break;
     }

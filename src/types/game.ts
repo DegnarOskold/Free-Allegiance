@@ -2,43 +2,91 @@ export type OreType =
   | 'ferrite'
   | 'silicate'
   | 'titanium'
+  | 'beryl'
   | 'helium3'
+  | 'tantalum'
   | 'uranium'
   | 'xenoCrystal';
 
 export type OreBag = Record<OreType, number>;
 
-export type FactionId = 'player' | 'rigellian' | 'mauna' | 'brak' | 'vexari';
+export type FactionId =
+  | 'player'
+  | 'rigellian'
+  | 'mauna'
+  | 'brak'
+  | 'vexari'
+  | 'krellian'
+  | 'zephyri';
 
 export type BuildingType =
   | 'command_hub'
   | 'solar_array'
   | 'fusion_reactor'
+  | 'antimatter_core'
   | 'habitat_dome'
   | 'hydro_farm'
   | 'repair_bay'
+  | 'security_hq'
+  | 'medical_bay'
   | 'ore_mine'
+  | 'deep_drill'
   | 'ore_refinery'
+  | 'ore_silo'
   | 'defense_laser'
+  | 'flak_battery'
   | 'shield_gen'
+  | 'sensor_array'
+  | 'cloak_gen'
   | 'missile_silo'
   | 'shipyard'
+  | 'troop_barracks'
   | 'spy_uplink'
   | 'asteroid_engine'
   | 'trade_beacon';
 
-export type WarheadType = 'standard' | 'emp' | 'nuclear' | 'cluster';
+export type MissileChassis = 'standard' | 'long_range' | 'stealth';
 
-export type ShipClass = 'scout' | 'colony_ship' | 'interceptor' | 'frigate';
+export type WarheadType =
+  | 'standard'
+  | 'emp'
+  | 'nuclear'
+  | 'cluster'
+  | 'bio_plague'
+  | 'subverter'
+  | 'seismic';
+
+export type ShipClass =
+  | 'scout'
+  | 'freighter'
+  | 'colony_ship'
+  | 'interceptor'
+  | 'bomber'
+  | 'frigate'
+  | 'cruiser'
+  | 'assault_pod';
 
 export type BlueprintId =
   | 'fusion_reactor'
+  | 'antimatter_core'
   | 'ore_refinery'
+  | 'deep_drill'
   | 'shield_gen'
+  | 'flak_battery'
+  | 'sensor_array'
+  | 'cloak_gen'
   | 'emp_warhead'
   | 'nuclear_warhead'
   | 'cluster_warhead'
+  | 'bio_warhead'
+  | 'subverter_warhead'
+  | 'seismic_warhead'
+  | 'heavy_chassis'
+  | 'stealth_chassis'
+  | 'bomber_hull'
   | 'frigate_hull'
+  | 'cruiser_hull'
+  | 'troop_barracks'
   | 'asteroid_engine'
   | 'spy_uplink'
   | 'trade_beacon';
@@ -50,6 +98,41 @@ export type AdvisorId =
   | 'spymaster'
   | 'broker';
 
+export type AgentRole =
+  | 'engineer'
+  | 'geologist'
+  | 'tactician'
+  | 'spy'
+  | 'diplomat'
+  | 'governor';
+
+export type AgentStatus =
+  | 'available'
+  | 'stationed'
+  | 'in_transit'
+  | 'undercover'
+  | 'captured';
+
+export interface AgentEntity {
+  id: string;
+  name: string;
+  role: AgentRole;
+  skill: number; // 1..5
+  loyalty: number; // 0..100
+  hireCost: number;
+  upkeepPerDay: number;
+  status: AgentStatus;
+  asteroidId: string | null;
+  targetAsteroidId: string | null;
+  transitTimer: number;
+  capturedBy: FactionId | null;
+  ransomCost: number;
+  cooldown: number;
+  color: string;
+}
+
+export type LogisticsRole = 'balanced' | 'exporter' | 'depot';
+
 export type TreatyType = 'war' | 'hostile' | 'neutral' | 'trade' | 'non_aggression' | 'alliance';
 
 export type RockType = 'metallic' | 'silicate' | 'carbonaceous' | 'crystalline' | 'volcanic';
@@ -60,7 +143,7 @@ export type Difficulty = 'cadet' | 'commander' | 'overlord';
 
 export type SectorSize = 'compact' | 'standard' | 'vast';
 
-export type GameSpeed = 0 | 1 | 2 | 4 | 8;
+export type GameSpeed = 0 | 1 | 2 | 4 | 8 | 16;
 
 export type EspionageOpType = 'recon' | 'sabotage_power' | 'steal_credits' | 'steal_blueprint' | 'incite_unrest';
 
@@ -117,14 +200,21 @@ export interface Asteroid {
   tiles: AsteroidTile[]; // length = gridSize * gridSize
   buildings: BuildingInstance[];
   // Economy & Geology
-  oreDeposits: OreBag; // remaining mineable reserves
+  oreDeposits: OreBag; // remaining underground mineable reserves
   oreRichness: OreBag; // extraction multiplier 0..2
+  oreStock: OreBag; // physically stored ore on this asteroid
+  oreCapacity: number; // max total ore units storable here
+  logisticsRole: LogisticsRole;
+  autoShuttleCooldown?: number;
   scannedByPlayer: boolean;
   intelTimer: number; // > 0 reveals enemy buildings/strength
   // Colony state (when owned)
   population: number;
   maxPopulation: number;
   morale: number; // 0..100
+  taxRate: number; // 0, 5, 10, 15, 20 (%)
+  crimeLevel: number; // 0..100
+  plagueTimer: number; // seconds remaining of plague outbreak
   powerProduced: number;
   powerConsumed: number;
   foodProduced: number;
@@ -149,6 +239,8 @@ export interface MissileInFlight {
   id: string;
   owner: FactionId;
   warhead: WarheadType;
+  chassis?: MissileChassis;
+  cloaked?: boolean;
   fromAsteroidId: string;
   targetAsteroidId: string;
   x: number;
@@ -157,12 +249,15 @@ export interface MissileInFlight {
   vy: number;
   speed: number;
   hp: number;
+  maxRange?: number;
+  distanceTraveled?: number;
 }
 
 export interface SurfaceMissileEntity {
   id: string;
   owner: FactionId;
   warhead: WarheadType;
+  chassis?: MissileChassis;
   asteroidId: string;
   x: number;
   y: number;
@@ -182,8 +277,12 @@ export interface FleetInFlight {
   owner: FactionId;
   fromAsteroidId: string;
   targetAsteroidId: string;
-  mission: 'scout' | 'colonize' | 'attack' | 'reinforce';
+  mission: 'scout' | 'colonize' | 'attack' | 'reinforce' | 'cargo';
   ships: Record<ShipClass, number>;
+  cargo?: Partial<OreBag>;
+  returnAsteroidId?: string;
+  cloaked?: boolean;
+  skirmishCooldown?: number;
   x: number;
   y: number;
   speed: number;
@@ -197,7 +296,7 @@ export interface BattleShipEntity {
   shipClass: ShipClass;
   x: number; // asteroid grid coordinates (-1.5 .. gridSize + 0.5)
   y: number;
-  z?: number; // current orbital altitude (descends from ~96/115 down to combat 54)
+  z?: number; // current orbital altitude (descends from ~92/114 down to combat 54)
   targetZ?: number;
   vx: number;
   vy: number;
@@ -267,6 +366,13 @@ export interface VisualEffect {
   duration: number;
 }
 
+export interface ActiveSectorHazard {
+  kind: 'solar_flare' | 'meteor_shower' | 'pirate_raid';
+  label: string;
+  remainingSeconds: number;
+  asteroidId?: string;
+}
+
 export type DiplomaticActionType =
   | 'gift'
   | 'trade'
@@ -315,10 +421,11 @@ export interface FactionState {
   species: string;
   color: string;
   accent: string;
-  personality: 'mercantile' | 'hive' | 'raider' | 'shadow' | 'human';
+  personality: 'mercantile' | 'hive' | 'raider' | 'shadow' | 'industrial' | 'xenobio' | 'human';
+  preferredOre: OreType;
   alive: boolean;
   credits: number;
-  oreStock: OreBag;
+  oreStock: OreBag; // aggregated sum across faction's owned colonies
   blueprints: BlueprintId[];
   relationToPlayer: number; // -100..+100
   treatyWithPlayer: TreatyType;
@@ -360,6 +467,8 @@ export interface GameStats {
   asteroidImpacts: number;
   espionageSuccesses: number;
   oreSoldValue: number;
+  oreShuttled: number;
+  deepSpaceSkirmishes: number;
 }
 
 export interface GameSettings {
@@ -368,6 +477,7 @@ export interface GameSettings {
   autoPauseOnDiplomacy: boolean;
   showVelocityVectors: boolean;
   showTerritoryRings: boolean;
+  showSensorRings: boolean;
 }
 
 export interface GameState {
@@ -380,11 +490,14 @@ export interface GameState {
   sectorHeight: number;
   // Time
   elapsedSeconds: number;
-  stardateDay: number; // increments every 2 game seconds (~1 day at 1x)
+  stardateDay: number; // increments every 4 game seconds (~1 day at 1x)
   speed: GameSpeed;
   pausedBeforeAlert: boolean;
   // Core entities
   factions: Record<FactionId, FactionState>;
+  relationsMatrix: Record<FactionId, Record<FactionId, number>>;
+  treatiesMatrix: Record<FactionId, Record<FactionId, TreatyType>>;
+  agents: AgentEntity[];
   asteroids: Asteroid[];
   missiles: MissileInFlight[];
   surfaceMissiles: SurfaceMissileEntity[];
@@ -393,6 +506,9 @@ export interface GameState {
   fleets: FleetInFlight[];
   battles: ActiveBattle[];
   effects: VisualEffect[];
+  // Dynamic hazards
+  activeHazard: ActiveSectorHazard | null;
+  nextHazardTimer: number;
   // Corporate & diplomacy
   market: TetraCorpMarket;
   diplomaticInbox: DiplomaticMessage[];
@@ -411,6 +527,8 @@ export interface GameState {
   lastAutosaveDay: number;
   // Isolated training demo flag
   isDemoMode?: boolean;
+  // Allows Drill #13 to enforce fog-of-war in demo mode
+  enforceSensorFogInDemo?: boolean;
 }
 
 export type DemoId =
@@ -424,7 +542,10 @@ export type DemoId =
   | 'missile_defense'
   | 'fleet_defense'
   | 'diplomacy_espionage'
-  | 'asteroid_engines';
+  | 'asteroid_engines'
+  | 'ore_logistics'
+  | 'sensors_stealth'
+  | 'agents_trade';
 
 export interface DemoTaskStatus {
   id: string;
